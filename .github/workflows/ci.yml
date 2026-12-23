@@ -1,0 +1,159 @@
+name: CI
+
+on:
+  push:
+    branches: [main, "feat/0.1.x"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mint-ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHONDONTWRITEBYTECODE: '1'
+  VCPKG_DISABLE_METRICS: '1'
+
+jobs:
+  boundaries:
+    name: Compatibility boundaries
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      baseline: ${{ steps.manifest.outputs.baseline }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Check sources and exercise the rules
+        run: |
+          python3 tools/quality/check_compatibility_boundaries.py
+          python3 -m unittest discover -s tests/quality -v
+          cmake -P tests/quality/build_options.cmake
+      - name: Read the vcpkg commit from the manifest
+        id: manifest
+        shell: python
+        run: |
+          import json
+          import os
+          import re
+          from pathlib import Path
+          baseline = json.loads(Path("vcpkg.json").read_text(encoding="utf-8"))["builtin-baseline"]
+          if not re.fullmatch("[0-9a-f]{40}", baseline):
+              raise SystemExit("Expected a full vcpkg commit ID")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              print(f"baseline={baseline}", file=output)
+
+  build:
+    name: ${{ matrix.name }}
+    needs: boundaries
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux / embedded core
+            os: ubuntu-24.04
+            preset: core-linux-fallback
+            profile: core
+          - name: Linux / ASan + UBSan
+            os: ubuntu-24.04
+            preset: core-sanitize
+            profile: core
+            asan: detect_leaks=1
+          - name: Linux x64 / Release
+            os: ubuntu-24.04
+            preset: vcpkg-linux-release
+            profile: desktop
+          - name: Linux x64 / Debug without shell
+            os: ubuntu-24.04
+            preset: vcpkg-linux-no-shell
+            profile: no-shell
+          - name: macOS arm64 / Release
+            os: macos-15
+            preset: vcpkg-osx-release
+            profile: desktop
+          - name: Windows x64 / Release
+            os: windows-2022
+            preset: vcpkg-windows-release
+            profile: desktop
+            options: -G "Visual Studio 17 2022" -A x64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: ${{ matrix.profile == 'core' && 15 || 35 }}
+    env:
+      VCPKG_ROOT: ${{ github.workspace }}/build/ci-vcpkg
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+      - name: Check out the pinned vcpkg toolchain
+        if: matrix.profile != 'core'
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: microsoft/vcpkg
+          ref: ${{ needs.boundaries.outputs.baseline }}
+          path: build/ci-vcpkg
+          persist-credentials: false
+      - name: Install Linux development files
+        if: matrix.profile != 'core' && runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libcurl4-openssl-dev openssl
+      - name: Bootstrap vcpkg on Unix
+        if: matrix.profile != 'core' && runner.os != 'Windows'
+        run: ./build/ci-vcpkg/bootstrap-vcpkg.sh -disableMetrics
+      - name: Bootstrap vcpkg on Windows
+        if: matrix.profile != 'core' && runner.os == 'Windows'
+        run: .\build\ci-vcpkg\bootstrap-vcpkg.bat -disableMetrics
+      - name: Configure core
+        if: matrix.profile == 'core'
+        run: cmake --preset ${{ matrix.preset }}
+      - name: Configure desktop
+        if: matrix.profile != 'core'
+        run: cmake --preset ${{ matrix.preset }} ${{ matrix.options }} -DMINT_BUILD_REVISION=${{ github.sha }}
+      - name: Build
+        run: cmake --build --preset ${{ matrix.preset }} --parallel 3
+      - name: Run the test suite
+        env:
+          ASAN_OPTIONS: ${{ matrix.asan }}
+        run: ctest --preset ${{ matrix.preset }} -j 2 --output-junit "${{ runner.temp }}/mint-tests.xml"
+      - name: Verify platform coverage
+        run: python tools/ci/check_test_results.py ${{ matrix.profile }} "${{ runner.temp }}/mint-tests.xml"
+      - name: Verify CLI installation, upgrade and archive
+        if: matrix.profile == 'desktop'
+        run: python tools/ci/check_package.py "build/${{ matrix.preset }}" --require-vcpkg-notices
+      - name: Keep the verified CLI package and SHA256 checksum
+        if: matrix.profile == 'desktop' && github.event_name != 'pull_request'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: mint-${{ matrix.preset }}-${{ github.sha }}
+          path: |
+            build/${{ matrix.preset }}/packages/mint-*.tar.gz*
+            build/${{ matrix.preset }}/packages/mint-*.zip*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+  gate:
+    name: CI Gate
+    needs: [boundaries, build]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Require every job to succeed
+        env:
+          RESULTS_JSON: ${{ toJSON(needs.*.result) }}
+        shell: python3 {0}
+        run: |
+          import json
+          import os
+          results = json.loads(os.environ["RESULTS_JSON"])
+          if not results or any(result != "success" for result in results):
+              raise SystemExit(f"CI gate failed: {results}")
+          print(f"All {len(results)} CI jobs succeeded.")

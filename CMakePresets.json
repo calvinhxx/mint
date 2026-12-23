@@ -1,0 +1,197 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 25,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "base",
+      "hidden": true,
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "BUILD_TESTING": "ON"
+      }
+    },
+    {
+      "name": "core",
+      "displayName": "Embedded core Release",
+      "inherits": "base",
+      "cacheVariables": { "MINT_BUILD_CLI": "OFF", "CMAKE_BUILD_TYPE": "Release" }
+    },
+    {
+      "name": "core-linux-fallback",
+      "displayName": "Embedded core Linux descriptor fallback",
+      "inherits": "core",
+      "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Linux" },
+      "cacheVariables": { "MINT_HAS_SPAWN_CLOSEFROM": "OFF" }
+    },
+    {
+      "name": "core-sanitize",
+      "displayName": "Embedded core ASan + UBSan",
+      "inherits": "core",
+      "condition": { "type": "inList", "string": "${hostSystemName}", "list": ["Linux", "Darwin"] },
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "CMAKE_CXX_FLAGS": "-fsanitize=address,undefined -fno-omit-frame-pointer",
+        "CMAKE_EXE_LINKER_FLAGS": "-fsanitize=address,undefined"
+      }
+    },
+    {
+      "name": "vcpkg-base",
+      "hidden": true,
+      "inherits": "base",
+      "toolchainFile": "$env{VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake"
+    },
+    {
+      "name": "vcpkg-osx",
+      "displayName": "vcpkg macOS arm64 Debug",
+      "inherits": "vcpkg-base",
+      "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Darwin" },
+      "cacheVariables": {
+        "VCPKG_TARGET_TRIPLET": "arm64-osx",
+        "CMAKE_OSX_ARCHITECTURES": "arm64"
+      }
+    },
+    {
+      "name": "vcpkg-osx-release",
+      "displayName": "vcpkg macOS arm64 Release",
+      "inherits": "vcpkg-osx",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Release" }
+    },
+    {
+      "name": "vcpkg-osx-x64",
+      "displayName": "vcpkg macOS x64 Debug",
+      "inherits": "vcpkg-base",
+      "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Darwin" },
+      "cacheVariables": {
+        "VCPKG_TARGET_TRIPLET": "x64-osx",
+        "CMAKE_OSX_ARCHITECTURES": "x86_64"
+      }
+    },
+    {
+      "name": "vcpkg-osx-x64-release",
+      "displayName": "vcpkg macOS x64 Release",
+      "inherits": "vcpkg-osx-x64",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Release" }
+    },
+    {
+      "name": "vcpkg-linux",
+      "displayName": "vcpkg Linux x64 Debug",
+      "inherits": "vcpkg-base",
+      "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Linux" },
+      "cacheVariables": {
+        "VCPKG_TARGET_TRIPLET": "x64-linux"
+      }
+    },
+    {
+      "name": "vcpkg-linux-release",
+      "displayName": "vcpkg Linux x64 Release",
+      "inherits": "vcpkg-linux",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Release" }
+    },
+    {
+      "name": "vcpkg-linux-no-shell",
+      "displayName": "vcpkg Linux x64 Debug without shell",
+      "inherits": "vcpkg-linux",
+      "cacheVariables": { "MINT_HAS_SHELL": "OFF" }
+    },
+    {
+      "name": "vcpkg-linux-arm64",
+      "displayName": "vcpkg Linux arm64 Debug",
+      "inherits": "vcpkg-base",
+      "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Linux" },
+      "cacheVariables": {
+        "VCPKG_TARGET_TRIPLET": "arm64-linux"
+      }
+    },
+    {
+      "name": "vcpkg-linux-arm64-release",
+      "displayName": "vcpkg Linux arm64 Release",
+      "inherits": "vcpkg-linux-arm64",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Release" }
+    },
+    {
+      "name": "vcpkg-windows",
+      "displayName": "vcpkg Windows x64 Debug",
+      "inherits": "vcpkg-base",
+      "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Windows" },
+      "cacheVariables": {
+        "VCPKG_TARGET_TRIPLET": "x64-windows"
+      }
+    },
+    {
+      "name": "vcpkg-windows-release",
+      "displayName": "vcpkg Windows x64 Release",
+      "inherits": "vcpkg-windows",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Release" }
+    },
+    {
+      "name": "vcpkg-windows-arm64",
+      "displayName": "vcpkg Windows arm64 Debug",
+      "inherits": "vcpkg-base",
+      "generator": "Visual Studio 17 2022",
+      "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Windows" },
+      "cacheVariables": {
+        "VCPKG_TARGET_TRIPLET": "arm64-windows"
+      },
+      "architecture": "ARM64"
+    },
+    {
+      "name": "vcpkg-windows-arm64-release",
+      "displayName": "vcpkg Windows arm64 Release",
+      "inherits": "vcpkg-windows-arm64",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Release" }
+    }
+  ],
+  "buildPresets": [
+    { "name": "core", "configurePreset": "core", "configuration": "Release" },
+    { "name": "core-linux-fallback", "configurePreset": "core-linux-fallback", "configuration": "Release" },
+    { "name": "core-sanitize", "configurePreset": "core-sanitize", "configuration": "RelWithDebInfo" },
+    { "name": "vcpkg-osx", "configurePreset": "vcpkg-osx", "configuration": "Debug" },
+    { "name": "vcpkg-osx-release", "configurePreset": "vcpkg-osx-release", "configuration": "Release" },
+    { "name": "vcpkg-osx-x64", "configurePreset": "vcpkg-osx-x64", "configuration": "Debug" },
+    { "name": "vcpkg-osx-x64-release", "configurePreset": "vcpkg-osx-x64-release", "configuration": "Release" },
+    { "name": "vcpkg-linux", "configurePreset": "vcpkg-linux", "configuration": "Debug" },
+    { "name": "vcpkg-linux-release", "configurePreset": "vcpkg-linux-release", "configuration": "Release" },
+    { "name": "vcpkg-linux-no-shell", "configurePreset": "vcpkg-linux-no-shell", "configuration": "Debug" },
+    { "name": "vcpkg-linux-arm64", "configurePreset": "vcpkg-linux-arm64", "configuration": "Debug" },
+    { "name": "vcpkg-linux-arm64-release", "configurePreset": "vcpkg-linux-arm64-release", "configuration": "Release" },
+    { "name": "vcpkg-windows", "configurePreset": "vcpkg-windows", "configuration": "Debug" },
+    { "name": "vcpkg-windows-release", "configurePreset": "vcpkg-windows-release", "configuration": "Release" },
+    { "name": "vcpkg-windows-arm64", "configurePreset": "vcpkg-windows-arm64", "configuration": "Debug" },
+    { "name": "vcpkg-windows-arm64-release", "configurePreset": "vcpkg-windows-arm64-release", "configuration": "Release" }
+  ],
+  "testPresets": [
+    {
+      "name": "test-base",
+      "hidden": true,
+      "output": { "outputOnFailure": true },
+      "execution": { "noTestsAction": "error" }
+    },
+    { "name": "core", "inherits": "test-base", "configurePreset": "core", "configuration": "Release" },
+    { "name": "core-linux-fallback", "inherits": "test-base", "configurePreset": "core-linux-fallback", "configuration": "Release" },
+    {
+      "name": "core-sanitize",
+      "inherits": "test-base",
+      "configurePreset": "core-sanitize",
+      "configuration": "RelWithDebInfo",
+      "environment": { "UBSAN_OPTIONS": "print_stacktrace=1:halt_on_error=1" }
+    },
+    { "name": "vcpkg-osx", "inherits": "test-base", "configurePreset": "vcpkg-osx", "configuration": "Debug" },
+    { "name": "vcpkg-osx-release", "inherits": "test-base", "configurePreset": "vcpkg-osx-release", "configuration": "Release" },
+    { "name": "vcpkg-osx-x64", "inherits": "test-base", "configurePreset": "vcpkg-osx-x64", "configuration": "Debug" },
+    { "name": "vcpkg-osx-x64-release", "inherits": "test-base", "configurePreset": "vcpkg-osx-x64-release", "configuration": "Release" },
+    { "name": "vcpkg-linux", "inherits": "test-base", "configurePreset": "vcpkg-linux", "configuration": "Debug" },
+    { "name": "vcpkg-linux-release", "inherits": "test-base", "configurePreset": "vcpkg-linux-release", "configuration": "Release" },
+    { "name": "vcpkg-linux-no-shell", "inherits": "test-base", "configurePreset": "vcpkg-linux-no-shell", "configuration": "Debug" },
+    { "name": "vcpkg-linux-arm64", "inherits": "test-base", "configurePreset": "vcpkg-linux-arm64", "configuration": "Debug" },
+    { "name": "vcpkg-linux-arm64-release", "inherits": "test-base", "configurePreset": "vcpkg-linux-arm64-release", "configuration": "Release" },
+    { "name": "vcpkg-windows", "inherits": "test-base", "configurePreset": "vcpkg-windows", "configuration": "Debug" },
+    { "name": "vcpkg-windows-release", "inherits": "test-base", "configurePreset": "vcpkg-windows-release", "configuration": "Release" },
+    { "name": "vcpkg-windows-arm64", "inherits": "test-base", "configurePreset": "vcpkg-windows-arm64", "configuration": "Debug" },
+    { "name": "vcpkg-windows-arm64-release", "inherits": "test-base", "configurePreset": "vcpkg-windows-arm64-release", "configuration": "Release" }
+  ]
+}
