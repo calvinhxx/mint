@@ -1,0 +1,287 @@
+#include "core/cancellation.h"
+#include "editing/edit_file.h"
+#include "core/text.h"
+#include "workspace/workspace.h"
+#include "support/check.h"
+#include "support/files.h"
+#include "support/temp_dir.h"
+
+#include <chrono>
+#include <iterator>
+#include <stdexcept>
+
+namespace fs = std::filesystem;
+using namespace mint;
+
+namespace {
+using mint::test::check;
+using mint::test::expect_error;
+using mint::test::read_bytes;
+using mint::test::write_file;
+
+#ifndef _WIN32
+void prepare_publication(const fs::path& root) {
+    const auto target = root / "prepared";
+    const auto absent = edit_file::read(root, "prepared", true);
+    std::string staged;
+    const auto created = edit_file::commit(root, "prepared", absent, "one", {}, [&](std::string_view token) {
+        check(!token.empty() && token.size() <= 512 && !fs::exists(target));
+        staged = token;
+    });
+    check(edit_file::matches_staged(staged, created));
+    const auto original = edit_file::read(root, "prepared", false);
+    check(edit_file::matches_staged(staged, original.identity));
+    check(!edit_file::matches_staged(edit_file::version(created), original.identity));
+    check(!edit_file::matches_staged(staged, absent.identity));
+
+    // A failed persistence callback or cancellation after preparation must leave the old bytes intact.
+    // 持久化回调失败或预写后取消时，必须保留原有字节。
+    expect_error([&] {
+        edit_file::commit(root, "prepared", original, "two", {}, [](std::string_view) {
+            throw std::runtime_error("Simulated journal failure");
+        });
+    });
+    bool prepared = false;
+    try {
+        edit_file::commit(root, "prepared", original, "two", [&] { return prepared; },
+                          [&](std::string_view) { prepared = true; });
+        throw std::logic_error("Missing cancellation after prepare");
+    } catch (const Cancelled&) {}
+    check(prepared && read_bytes(target) == "one");
+
+    // A committed replacement matches the staged identity even after reopening the path.
+    // 替换发布后重新打开路径，仍应匹配暂存时的文件身份。
+    edit_file::commit(root, "prepared", original, "two", {}, [&](std::string_view token) {
+        check(read_bytes(target) == "one" && !token.empty() && token != staged);
+        staged = token;
+    });
+    const auto published = edit_file::read(root, "prepared", false);
+    check(published.bytes == "two" && edit_file::matches_staged(staged, published.identity));
+    fs::rename(target, root / "was-prepared");
+    write_file(target, published.bytes);
+    fs::permissions(target, fs::status(root / "was-prepared").permissions());
+    fs::last_write_time(target, fs::last_write_time(root / "was-prepared"));
+    const auto replaced = edit_file::read(root, "prepared", false);
+    check(!edit_file::matches_staged(staged, replaced.identity));
+
+    // The final target check also covers writes made while the journal is being saved.
+    // 最终目标校验也要覆盖保存日志期间发生的写入。
+    expect_error([&] {
+        edit_file::commit(root, "prepared", replaced, "three", {}, [&](std::string_view) {
+            write_file(target, "later user edit");
+        });
+    });
+    check(read_bytes(target) == "later user edit");
+    const auto pending = edit_file::read(root, "created-during-prepare", true);
+    expect_error([&] {
+        edit_file::commit(root, "created-during-prepare", pending, "new", {}, [&](std::string_view) {
+            write_file(root / "created-during-prepare", "user");
+        });
+    });
+    check(read_bytes(root / "created-during-prepare") == "user");
+}
+#endif
+
+} // namespace（匿名命名空间）
+
+int main() {
+    check(is_text("\xf0\x9f\x8c", true) && !is_text("\xf0\x9f\x8c"));
+    check(!is_text(std::string_view("\xf0\0\0", 3), true) && !is_text("\xed\xa0", true));
+    check(!is_text("\xe0\x80", true) && !is_text("\xf4\x90", true));
+    check(unsafe_display("x\x1b") && unsafe_display("\x7f") && unsafe_display(std::string_view("\0", 1)));
+    expect_error([] { plan_edit({"a", "text", "bad\x1b"}, "text"); });
+    expect_error([] { plan_edit({"a\nb", "x", "y"}, "x"); });
+    const auto deletion = plan_edit({"name", "old\n", ""}, "old\nprivate\n");
+    check(deletion.contents == "private\n" && deletion.preview.find("private") == std::string::npos);
+    check(deletion.preview.find("@@ -1,1 +0,0 @@") != std::string::npos);
+    check(plan_edit({"name", "old\n", ""}, "prefix old\nnext\n").preview.find("+prefix next") != std::string::npos);
+    const mint::test::TempDir temp("edit");
+    const auto root = temp.path / "project";
+    fs::create_directories(root / "src");
+    const Workspace workspace(root);
+    const auto note = root / "note";
+    write_file(note, "before\n");
+    const EditRequest edit{"note", "before", "after"};
+    expect_error([&] { workspace.apply(edit, {}); });
+
+    const auto never = [](std::string_view) -> bool {
+        throw std::logic_error("Invalid edits must be rejected before asking");
+    };
+    for (const std::string name : {"", ".", "..", ".env", "src/.private", "../outside",
+                                   "/absolute", "bad\npath", "src/../note", "missing/child", "note"}) {
+        expect_error([&] { workspace.apply({name, std::nullopt, "created"}, never); });
+    }
+    check(!fs::exists(temp.path / "outside"));
+    check(read_bytes(note) == "before\n");
+    check(edit_file::version({}).empty());
+    check(!edit_file::matches_staged({}, {}));
+#ifdef _WIN32
+    expect_error([&] { workspace.apply(edit, never); });
+#else
+    prepare_publication(root);
+    const auto yes = [](std::string_view) { return true; };
+    // An absent target has no durable version. A published file must match a fresh read.
+    // 不存在的目标没有持久化版本。刚发布的文件必须与重新读取的结果一致。
+    const auto absent = edit_file::read(root, "tracked", true);
+    check(edit_file::version(absent.identity).empty());
+    const auto published = edit_file::commit(root, "tracked", absent, "mine", {});
+    const auto saved = edit_file::version(published);
+    check(!saved.empty() && saved.size() <= 512);
+    write_file(root / "unrelated", "other");
+    const auto initial = edit_file::read(root, "tracked", false);
+    check(edit_file::version(initial.identity) == saved);
+
+    // Changing the file before saving must not change the token of the captured version.
+    // 持久化之前发生的文件修改不能改变已捕获版本的标识。
+    const auto tracked = root / "tracked";
+    fs::last_write_time(tracked, fs::last_write_time(tracked) - std::chrono::hours(1));
+    const auto touched = edit_file::read(root, "tracked", false);
+    check(edit_file::same_target(initial, touched) && !edit_file::same_version(initial, touched));
+    check(edit_file::version(touched.identity) != saved && edit_file::version(published) == saved);
+    fs::rename(tracked, root / "moved-file");
+    write_file(tracked, "mine");
+    const auto replaced = edit_file::read(root, "tracked", false);
+    check(initial.bytes == replaced.bytes && !edit_file::same_target(initial, replaced));
+    check(edit_file::version(touched.identity) != edit_file::version(replaced.identity));
+
+    const auto invalid = [&](std::string_view old_text, std::string_view new_text) {
+        expect_error([&] { workspace.apply({"note", old_text, new_text}, never); });
+    };
+    invalid("missing", "after");
+    invalid("before", "before");
+    invalid("", "insert");
+    invalid("before", "\x1b[2J");
+    invalid("before", "hidden\xe2\x80\xae");
+    invalid("before", std::string(16385, 'a'));
+    invalid("before", std::string(201, '\n'));
+    write_file(note, "aaa");
+    invalid("aa", "b");
+    write_file(note, "before\r\nmixed\n");
+    invalid("before", "after");
+    write_file(note, std::string("a\0b", 3));
+    invalid("a", "b");
+    write_file(note, "before\n");
+    fs::permissions(note, fs::perms::owner_read);
+    invalid("before", "after");
+    fs::permissions(note, fs::perms::owner_all);
+    fs::create_hard_link(note, root / "hard");
+    invalid("before", "after");
+    fs::remove(root / "hard");
+    fs::create_symlink(note, root / "link");
+    fs::create_directory_symlink(temp.path, root / "alias");
+    expect_error([&] { workspace.apply({"link", "before", "after"}, never); });
+    expect_error([&] { workspace.apply({"alias/outside", std::nullopt, "after"}, never); });
+
+    // The approval applies only to the exact preview and file identity.
+    // 批准只对当前预览和原文件身份有效。
+    expect_error([&] { workspace.apply(edit, [&](std::string_view) {
+        fs::rename(note, root / "previous");
+        write_file(note, "before\n");
+        return true;
+    }); });
+    check(read_bytes(note) == "before\n");
+    expect_error([&] { workspace.apply({"new", std::nullopt, "mine"}, [&](std::string_view) {
+        write_file(root / "new", "someone else's file");
+        return true;
+    }); });
+    check(read_bytes(root / "new") == "someone else's file");
+    expect_error([&] { workspace.apply({"src/new", std::nullopt, "mine"}, [&](std::string_view) {
+        fs::rename(root / "src", root / "moved");
+        fs::create_directory_symlink(temp.path, root / "src");
+        return true;
+    }); });
+    check(!fs::exists(temp.path / "new") && !fs::exists(root / "moved/new"));
+
+    // Cancel after staging the temporary file. The original and directory must stay intact.
+    // 暂存文件创建后取消，原文件和目录中都不应留下改动。
+    bool stopped = false;
+    try {
+        workspace.apply(edit, yes, [&] {
+            for (const auto& entry : fs::directory_iterator(root))
+                if (entry.path().filename().string().starts_with(".mint-")) return true;
+            return false;
+        });
+    } catch (const Cancelled&) {
+        stopped = true;
+    }
+    check(stopped && read_bytes(note) == "before\n");
+    for (const auto& entry : fs::directory_iterator(root))
+        check(!entry.path().filename().string().starts_with(".mint-"));
+
+    write_file(note, "keep\r\ntext: 你好\r\nlast");
+    fs::permissions(note, fs::perms::owner_all);
+    workspace.apply({"note", "你好\nlast", "hello\nend"}, [&](std::string_view diff) {
+        check(diff.find("@@ -2,2 +2,2 @@") != diff.npos);
+        check(diff.find("-text: 你好") != diff.npos && diff.find("+text: hello") != diff.npos);
+        check(diff.find("No newline at end of file") != diff.npos);
+        return true;
+    });
+    check(read_bytes(note) == "keep\r\ntext: hello\r\nend");
+    check(fs::status(note).permissions() == fs::perms::owner_all);
+    workspace.apply({"新建.txt", std::nullopt, ""}, yes);
+    workspace.apply({"新建.txt", "", "🌱\n"}, yes);
+    check(read_bytes(root / "新建.txt") == "🌱\n");
+    check(fs::status(root / "新建.txt").permissions() == (fs::perms::owner_read | fs::perms::owner_write));
+
+    // replace_all updates every occurrence with multi-hunk preview and rejects empty old_text.
+    // replace_all 批量替换全部匹配并生成多块预览，同时拒绝空 old_text。
+    const auto batch = root / "batch.txt";
+    write_file(batch, "alpha\nkeep1\nkeep2\nalpha\n");
+    const auto multi_plan = plan_edit({"batch.txt", "alpha", "omega", true}, "alpha\nkeep1\nkeep2\nalpha\n");
+    check(multi_plan.replacements == 2);
+    check(multi_plan.contents == "omega\nkeep1\nkeep2\nomega\n");
+    check(multi_plan.preview.find("@@ -1,1 +1,1 @@") != multi_plan.preview.npos &&
+          multi_plan.preview.find("@@ -4,1 +4,1 @@") != multi_plan.preview.npos);
+    expect_error([&] { plan_edit({"batch.txt", "", "omega", true}, "alpha\n"); });
+    const auto multi_msg = workspace.apply({"batch.txt", "alpha", "omega", true}, yes);
+    check(multi_msg == "Applied 2 replacements." && read_bytes(batch) == "omega\nkeep1\nkeep2\nomega\n");
+
+    // Stale-read conflict detection blocks overwriting external changes since read_file().
+    // 过期读取冲突检测会阻止覆盖 read_file() 之后磁盘上的外部修改。
+    const auto watched = root / "watched.txt";
+    write_file(watched, "v1\n");
+    static_cast<void>(workspace.read_file("watched.txt"));
+    write_file(watched, "v1-external\n");
+    expect_error([&] { workspace.apply({"watched.txt", "v1", "v2"}, never); });
+    check(read_bytes(watched) == "v1-external\n");
+    static_cast<void>(workspace.read_file("watched.txt"));
+    workspace.apply({"watched.txt", "v1-external", "v2"}, yes);
+    workspace.apply({"watched.txt", "v2", "v3"}, yes);
+    check(read_bytes(watched) == "v3\n");
+
+    // Multi-hunk apply_edits applies sequentially, stays atomic on failure, and supports checkpoints/dotfiles.
+    // 多块 apply_edits 按序执行，失败时保持原子性，并支持检查点回滚与安全 dotfile 编辑。
+    const auto multi = root / "multi.txt";
+    write_file(multi, "one\nfoo\ntwo\nfoo\nthree\n");
+    int approvals = 0;
+    const auto count_yes = [&](std::string_view) { ++approvals; return true; };
+    const auto bad_multi = MultiEditRequest{"multi.txt", {{"one", "ONE"}, {"missing", "X"}}};
+    expect_error([&] { workspace.apply_edits(bad_multi, never); });
+    check(read_bytes(multi) == "one\nfoo\ntwo\nfoo\nthree\n");
+
+    Workspace cp_ws(root);
+    const auto history = cp_ws.enable_checkpoints();
+    history->begin_turn();
+    static_cast<void>(cp_ws.read_file("multi.txt"));
+    const auto ok_multi = MultiEditRequest{"multi.txt", {{"one", "ONE"}, {"foo", "BAR", true}}};
+    const auto summary = cp_ws.apply_edits(ok_multi, count_yes);
+    check(approvals == 1 && summary == "Applied 3 replacements across 2 edits.");
+    check(read_bytes(multi) == "ONE\nBAR\ntwo\nBAR\nthree\n");
+    static_cast<void>(history->finish_turn());
+    static_cast<void>(history->undo(0, yes));
+    check(read_bytes(multi) == "one\nfoo\ntwo\nfoo\nthree\n");
+
+    history->begin_turn();
+    static_cast<void>(cp_ws.read_file("multi.txt"));
+    write_file(multi, "external\n");
+    expect_error([&] { cp_ws.apply_edits({"multi.txt", {{"external", "bad"}}}, never); });
+    static_cast<void>(history->finish_turn());
+
+    const auto fmt = root / ".clang-format";
+    write_file(fmt, "IndentWidth: 2\n");
+    history->begin_turn();
+    cp_ws.apply({".clang-format", "IndentWidth: 2", "IndentWidth: 4"}, yes);
+    check(read_bytes(fmt) == "IndentWidth: 4\n");
+    static_cast<void>(history->finish_turn());
+#endif
+}

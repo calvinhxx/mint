@@ -8,6 +8,7 @@ endif()
 project(mint VERSION 0.1.0 LANGUAGES CXX)
 
 include(cmake/MintTargets.cmake)
+include(cmake/MintFeatures.cmake)
 
 # A parent project may already supply these targets, including through add_subdirectory().
 # 宿主项目也可以提前提供这些目标，包括通过 add_subdirectory() 引入的目标。

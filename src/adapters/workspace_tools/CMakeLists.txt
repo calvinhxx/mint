@@ -1,0 +1,8 @@
+mint_add_library(mint_workspace_tools workspace_tools.cpp)
+target_link_libraries(mint_workspace_tools PUBLIC mint_workspace mint_tools PRIVATE mint_core)
+if("http" IN_LIST mint_dependencies)
+    target_sources(mint_workspace_tools PRIVATE web_fetch.cpp)
+    target_link_libraries(mint_workspace_tools PRIVATE mint_transport)
+else()
+    target_sources(mint_workspace_tools PRIVATE web_stub.cpp)
+endif()
