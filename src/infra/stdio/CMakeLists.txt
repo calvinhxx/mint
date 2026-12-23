@@ -1,0 +1,7 @@
+mint_add_library(mint_stdio command.cpp rpc_transport.cpp)
+if(MINT_HAS_SHELL)
+    target_sources(mint_stdio PRIVATE process_posix.cpp)
+    target_link_libraries(mint_stdio PRIVATE mint_core mint_platform)
+else()
+    target_sources(mint_stdio PRIVATE process_stub.cpp)
+endif()

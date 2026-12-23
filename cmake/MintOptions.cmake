@@ -1,5 +1,5 @@
 set(mint_adapters "")
-foreach(adapter IN ITEMS providers session)
+foreach(adapter IN ITEMS providers session mcp lsp)
     string(TOUPPER "${adapter}" component)
     if(NOT MINT_BUILD_CLI)
         option(MINT_BUILD_${component} "Include the ${adapter} adapter in a headless build" OFF)
