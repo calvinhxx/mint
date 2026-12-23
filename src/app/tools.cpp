@@ -1,0 +1,172 @@
+#include "tools.h"
+#include "cli/cli_options.h"
+#include "cli/console.h"
+#include "cli/web.h"
+#include "logging/log.h"
+#include "lsp/lsp_client.h"
+#include "mcp/mcp_client.h"
+#include "mcp/web_search.h"
+#include "providers/user_config.h"
+#include "settings/settings.h"
+
+#include <chrono>
+#include <cstdlib>
+#include <stdexcept>
+
+namespace mint::app {
+
+AgentConfig agent_config(const CliOptions& cli, const UserConfig& user_config, const WorkspaceApprovals& approvals) {
+    AgentConfig config;
+    config.instructions = workspace_instructions(approvals);
+    config.planning = true;
+    config.batch_reads = cli.editing || cli.verify.has_value();
+    config.delegation = cli.models.delegation;
+    config.parallel_subagents = cli.models.parallel_subagents;
+    config.max_steps = budget_env_count("MINT_MAX_STEPS",
+                                       user_config.max_steps.value_or(config.max_steps), 1, UserConfig::step_limit);
+    config.max_calls = budget_env_count("MINT_MAX_CALLS",
+                                       user_config.max_calls.value_or(config.max_calls),
+                                       0, UserConfig::tool_call_limit);
+    config.max_parallel_reads = budget_env_count("MINT_MAX_PARALLEL_READS",
+                                                user_config.max_parallel_reads.value_or(config.max_parallel_reads),
+                                                1, ToolRegistry::parallel_limit);
+    config.max_subagents = budget_env_count("MINT_MAX_SUBAGENTS",
+                                            user_config.max_subagents.value_or(config.max_subagents),
+                                            1, AgentConfig::subagent_limit);
+    if (cli.verify) {
+        Workspace::validate_command(*cli.verify);
+        config.verification = ToolCall{"", "run_command", {{"command", *cli.verify}, {"timeout_seconds", std::int64_t{120}}}};
+    }
+    return config;
+}
+
+ToolSet connect_tools(const Workspace& workspace, const WorkspaceApprovals& approvals,
+                      const std::shared_ptr<WebAccess>& web,
+                      const CliOptions& cli, const Settings& settings,
+                      const std::filesystem::path& root) {
+    ToolSet tools;
+    const bool allow_http_mcp = !cli.plan_only;
+    const bool allow_stdio_servers = !cli.plan_only && Workspace::capabilities().shell;
+    if (allow_stdio_servers) {
+        const auto default_lsp_timeout = budget_env_count("MINT_LSP_TIMEOUT_SECONDS", 15, 1, 60);
+        for (const auto& entry : settings.lsp_servers) {
+            console::TurnInterrupt guard;
+            LspServerConfig lsp_config;
+            lsp_config.workspace_root = root;
+            lsp_config.command = entry.command;
+            lsp_config.extensions = entry.extensions;
+            lsp_config.timeout = std::chrono::seconds(entry.timeout_seconds);
+            tools.lsp_clients.push_back(LspClient::connect(lsp_config, console::TurnInterrupt::cancelled));
+            std::string exts;
+            for (const auto& ext : entry.extensions) {
+                if (!exts.empty()) exts += ',';
+                exts += ext;
+            }
+            tools.lsp_summary += entry.name + "  " + (exts.empty() ? "*" : exts) + "\n";
+            MINT_LOG_INFO("[cli] lsp_connected server=" + entry.name);
+        }
+        if (cli.lsp_server) {
+            console::TurnInterrupt guard;
+            LspServerConfig lsp_config;
+            lsp_config.workspace_root = root;
+            lsp_config.command = split_lsp_command(*cli.lsp_server);
+            lsp_config.timeout = std::chrono::seconds(default_lsp_timeout);
+            tools.lsp_clients.push_back(LspClient::connect(lsp_config, console::TurnInterrupt::cancelled));
+            tools.lsp_summary += "cli  " + *cli.lsp_server + "\n";
+            MINT_LOG_INFO("[cli] lsp_connected server=cli");
+        }
+    }
+
+    auto effective_approvals = approvals;
+    if (effective_approvals.edit && !tools.lsp_clients.empty()) {
+        std::vector<std::weak_ptr<LspClient>> weak_lsp;
+        weak_lsp.reserve(tools.lsp_clients.size());
+        for (const auto& client : tools.lsp_clients) {
+            if (client) weak_lsp.push_back(client);
+        }
+        effective_approvals.after_edit = [weak_lsp = std::move(weak_lsp)](
+                std::string_view relative_path, const std::function<bool()>& cancelled) -> std::string {
+            for (const auto& weak : weak_lsp) {
+                if (const auto client = weak.lock(); client && client->handles_path(relative_path))
+                    return client->sync_and_diagnose(std::string(relative_path), cancelled);
+            }
+            return {};
+        };
+    }
+
+    tools.registry = workspace_tools(workspace, effective_approvals);
+    if (web->can_search()) {
+        const auto* local = std::getenv("MINT_WEB_SEARCH_URL");
+        if (local && !approvals.web_allow_loopback)
+            throw std::runtime_error("MINT_WEB_SEARCH_URL is restricted to loopback tests.");
+        add_web_search(tools.registry, [web](const std::string& query) { web->reserve_search(query); },
+                       local ? local : "");
+    }
+
+    if (allow_http_mcp || allow_stdio_servers) {
+        const auto default_mcp_timeout = budget_env_count("MINT_MCP_TIMEOUT_SECONDS", 15, 1, 60);
+        for (const auto& entry : settings.mcp_servers) {
+            const bool is_http = !entry.url.empty();
+            if (is_http ? !allow_http_mcp : !allow_stdio_servers) continue;
+            console::TurnInterrupt guard;
+            McpServerConfig mcp_config;
+            mcp_config.server_name = entry.name;
+            mcp_config.command = entry.command;
+            mcp_config.url = entry.url;
+            for (const auto& [header_name, header_value] : entry.headers)
+                mcp_config.headers.push_back(header_name + ": " + header_value);
+            if (!entry.bearer_token_env.empty()) {
+                const auto* raw_token = std::getenv(entry.bearer_token_env.c_str());
+                if (!raw_token || !*raw_token)
+                    throw std::runtime_error("MCP server '" + entry.name + "' requires environment variable " +
+                                             entry.bearer_token_env + ".");
+                const std::string_view token(raw_token);
+                if (token.size() > 1024 || token.find_first_of("\r\n\0", 0, 3) != token.npos)
+                    throw std::runtime_error("MCP server '" + entry.name + "' bearer token environment variable is invalid.");
+                // Never log header values or bearer tokens.
+                // 严禁在日志中输出请求头的值或 Bearer 令牌。
+                mcp_config.headers.push_back("Authorization: Bearer " + std::string(token));
+            }
+            mcp_config.allowed_tools = entry.allowed_tools;
+            mcp_config.timeout = std::chrono::seconds(entry.timeout_seconds);
+            auto client = McpClient::connect(mcp_config, console::TurnInterrupt::cancelled);
+            const auto registered = client->register_tools(tools.registry);
+            tools.mcp_clients.push_back(std::move(client));
+            tools.mcp_summary += entry.name + "  " + (is_http ? "http" : "stdio") +
+                                 "  tools=" + std::to_string(registered.size()) + "\n";
+            MINT_LOG_INFO("[cli] mcp_connected server=" + entry.name +
+                          " tools=" + std::to_string(registered.size()));
+        }
+        if (cli.mcp_url && allow_http_mcp) {
+            console::TurnInterrupt guard;
+            McpServerConfig mcp_config;
+            mcp_config.url = *cli.mcp_url;
+            mcp_config.allowed_tools = cli.mcp_tools;
+            mcp_config.timeout = std::chrono::seconds(default_mcp_timeout);
+            auto client = McpClient::connect(mcp_config, console::TurnInterrupt::cancelled);
+            const auto registered = client->register_tools(tools.registry);
+            tools.mcp_clients.push_back(std::move(client));
+            tools.mcp_summary += "cli  http  tools=" + std::to_string(registered.size()) + "\n";
+            MINT_LOG_INFO("[cli] mcp_connected transport=http tools=" + std::to_string(registered.size()));
+        }
+        if (cli.mcp_server && allow_stdio_servers) {
+            console::TurnInterrupt guard;
+            McpServerConfig mcp_config;
+            mcp_config.command = split_mcp_command(*cli.mcp_server);
+            mcp_config.allowed_tools = cli.mcp_tools;
+            mcp_config.timeout = std::chrono::seconds(default_mcp_timeout);
+            auto client = McpClient::connect(mcp_config, console::TurnInterrupt::cancelled);
+            const auto registered = client->register_tools(tools.registry);
+            tools.mcp_clients.push_back(std::move(client));
+            tools.mcp_summary += "cli  stdio  tools=" + std::to_string(registered.size()) + "\n";
+            MINT_LOG_INFO("[cli] mcp_connected tools=" + std::to_string(registered.size()));
+        }
+        if (!tools.lsp_clients.empty()) {
+            const auto registered = LspClient::register_routed_tools(tools.registry, tools.lsp_clients);
+            MINT_LOG_INFO("[cli] lsp_registered tools=" + std::to_string(registered.size()));
+        }
+    }
+    return tools;
+}
+
+} // namespace mint::app（命名空间结束）

@@ -1,2 +1,6 @@
+find_package(Python3 QUIET COMPONENTS Interpreter)
 add_subdirectory(unit)
 include(embedding/register.cmake)
+if(TARGET mint)
+    add_subdirectory(integration)
+endif()

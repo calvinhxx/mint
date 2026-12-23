@@ -8,13 +8,27 @@ endif()
 configure_file(build_info.h.in generated/build_info.h @ONLY)
 
 mint_add_library(mint_cli
+    conversation.cpp
     diagnostics.cpp
+    invocation.cpp
     prompt_urls.cpp
+    web.cpp
+    repl.cpp
+    serve.cpp
+    turn.cpp
     commands/checkpoint_args.cpp
     commands/cli_options.cpp
+    commands/context_commands.cpp
+    commands/dispatch.cpp
     commands/registry.cpp
+    commands/timeline.cpp
+    commands/preview.cpp
     commands/model_commands.cpp
     commands/reasoning.cpp
+    commands/project_context.cpp
+    commands/session_commands.cpp
+    commands/task_commands.cpp
+    commands/workspace_commands.cpp
     input/input_editor.cpp
     input/model_picker.cpp
     input/picker_view.cpp
