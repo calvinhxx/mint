@@ -1,0 +1,10 @@
+/build/
+/build-*/
+/vcpkg_installed/
+/CMakeUserPresets.json
+.DS_Store
+.env
+.env.*
+!.env.example
+__pycache__/
+*.py[cod]

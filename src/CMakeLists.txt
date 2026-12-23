@@ -1,0 +1,5 @@
+# The engine has no dependency on concrete storage, protocols or a terminal.
+# 引擎不依赖具体存储、协议实现或终端。
+add_subdirectory(engine/core)
+add_subdirectory(engine/checkpoints)
+add_subdirectory(engine/session_api)
