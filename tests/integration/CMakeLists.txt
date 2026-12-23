@@ -38,6 +38,15 @@ mint_integration(cli cli json_cli output_schema_cli skills_cli logging_cli menti
 mint_integration(cli serve_cli web_input web_search)
 mint_integration(cli build_info ARGS "${PROJECT_VERSION}" "revision=${MINT_BUILD_REVISION}"
     "$<BOOL:${MINT_HAS_EDIT}>" "$<BOOL:${MINT_HAS_SHELL}>")
+mint_integration(models doctor discovery registry LABEL cli)
+mint_integration(providers provider_cli provider_budget compatible chat_completions
+    anthropic_cli anthropic_mixed parallel_mixed gemini_cli)
 if(UNIX)
     mint_integration(cli interactive editor trace web_permissions web_search_permissions TIMEOUT 30)
+    mint_integration(models model picker reasoning LABEL cli TIMEOUT 30)
+    mint_integration(providers anthropic_stream chat_stream gemini_stream TIMEOUT 40)
+endif()
+find_program(MINT_OPENSSL_CLI openssl)
+if(MINT_OPENSSL_CLI)
+    mint_integration(providers tls TIMEOUT 30 ARGS "${MINT_OPENSSL_CLI}")
 endif()
