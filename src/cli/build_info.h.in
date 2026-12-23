@@ -1,0 +1,31 @@
+#pragma once
+
+// Only the CLI sees build metadata. Session and provider versions follow their own contracts.
+// 构建元数据只供命令行使用，会话格式与服务协议独立管理版本。
+#cmakedefine01 MINT_HAS_EDIT
+#cmakedefine01 MINT_HAS_SHELL
+
+namespace mint::build {
+
+inline constexpr bool edit = MINT_HAS_EDIT;
+inline constexpr bool shell = MINT_HAS_SHELL;
+inline constexpr char version[] = "@PROJECT_VERSION@";
+inline constexpr char revision[] = "@MINT_BUILD_REVISION@";
+inline constexpr char system[] = "@CMAKE_SYSTEM_NAME@";
+inline constexpr char compiler[] = "@CMAKE_CXX_COMPILER_ID@ @CMAKE_CXX_COMPILER_VERSION@";
+
+// Use the compiled slice, including cross-compiled and universal binaries.
+// 按实际编译的目标架构识别，兼容交叉编译和通用二进制文件。
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC)
+inline constexpr char architecture[] = "arm64";
+#elif defined(__x86_64__) || defined(_M_X64)
+inline constexpr char architecture[] = "x86_64";
+#elif defined(__i386__) || defined(_M_IX86)
+inline constexpr char architecture[] = "x86";
+#elif defined(__arm__) || defined(_M_ARM)
+inline constexpr char architecture[] = "arm";
+#else
+inline constexpr char architecture[] = "@CMAKE_SYSTEM_PROCESSOR@";
+#endif
+
+} // namespace mint::build（命名空间结束）
