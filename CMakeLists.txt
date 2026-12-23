@@ -5,6 +5,13 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     set(mint_standalone ON)
 endif()
 
+# The toolchain consumes the selected features on the first project() call.
+# 工具链在首次调用 project() 时读取选定的依赖特性。
+include(cmake/MintOptions.cmake)
+if(mint_standalone)
+    include(cmake/MintVcpkg.cmake)
+endif()
+
 project(mint VERSION 0.1.0 LANGUAGES CXX)
 
 include(cmake/MintTargets.cmake)
@@ -14,6 +21,9 @@ include(cmake/MintFeatures.cmake)
 # 宿主项目也可以提前提供这些目标，包括通过 add_subdirectory() 引入的目标。
 if(NOT TARGET Threads::Threads)
     find_package(Threads REQUIRED)
+endif()
+if("json" IN_LIST mint_dependencies AND NOT TARGET nlohmann_json::nlohmann_json)
+    find_package(nlohmann_json CONFIG REQUIRED)
 endif()
 
 add_subdirectory(src)

@@ -1,0 +1,39 @@
+{
+  "$schema": "https://raw.githubusercontent.com/microsoft/vcpkg-tool/main/docs/vcpkg.schema.json",
+  "name": "mint",
+  "version-string": "0.1.0",
+  "license": "MIT",
+  "builtin-baseline": "5cd4931b18d49c77074703cf293a7837ac7506fa",
+  "default-features": ["json", "logging", "http"],
+  "features": {
+    "json": {
+      "description": "JSON parsing for providers, disk sessions and stdio protocols",
+      "dependencies": ["nlohmann-json"]
+    },
+    "logging": {
+      "description": "Diagnostic logging for the CLI",
+      "dependencies": ["spdlog"]
+    },
+    "http": {
+      "description": "HTTPS for providers on platforms without system libcurl",
+      "dependencies": [
+        {
+          "name": "curl",
+          "platform": "!osx & !linux",
+          "default-features": false,
+          "features": ["ssl"]
+        }
+      ]
+    },
+    "bundled-curl": {
+      "description": "Build HTTPS-enabled libcurl with vcpkg",
+      "dependencies": [
+        {
+          "name": "curl",
+          "default-features": false,
+          "features": ["ssl"]
+        }
+      ]
+    }
+  }
+}

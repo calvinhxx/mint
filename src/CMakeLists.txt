@@ -12,3 +12,7 @@ add_subdirectory(infra/platform)
 add_subdirectory(infra/transport)
 add_subdirectory(adapters/workspace)
 add_subdirectory(adapters/workspace_tools)
+
+foreach(adapter IN LISTS mint_adapters)
+    add_subdirectory(adapters/${adapter})
+endforeach()
