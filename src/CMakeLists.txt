@@ -3,3 +3,5 @@
 add_subdirectory(engine/core)
 add_subdirectory(engine/checkpoints)
 add_subdirectory(engine/session_api)
+add_subdirectory(engine/tools)
+add_subdirectory(engine/agent)
