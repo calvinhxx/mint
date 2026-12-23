@@ -16,3 +16,7 @@ add_subdirectory(adapters/workspace_tools)
 foreach(adapter IN LISTS mint_adapters)
     add_subdirectory(adapters/${adapter})
 endforeach()
+
+if(TARGET mint_providers)
+    add_subdirectory(adapters/settings)
+endif()

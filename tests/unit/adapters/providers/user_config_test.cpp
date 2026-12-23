@@ -1,0 +1,264 @@
+#include "settings/settings.h"
+#include "providers/user_config.h"
+#include "support/check.h"
+#include "support/environment.h"
+#include "support/files.h"
+#include "support/temp_dir.h"
+
+#include <filesystem>
+#include <source_location>
+#include <string_view>
+#include <vector>
+
+namespace {
+
+using namespace mint;
+using mint::test::check;
+
+void rejected(std::string_view text, std::source_location where = std::source_location::current()) {
+    mint::test::expect_error([&] { static_cast<void>(parse_user_config(text)); }, where);
+}
+
+} // namespace（匿名命名空间）
+
+int main() {
+    const auto cfg = parse_user_config(R"({
+        "provider": "openai-chat",
+        "model": "qwen2.5-coder",
+        "base_url": "http://127.0.0.1:11434/v1",
+        "price_per_mtok": "0,0,0",
+        "subagent_provider": "anthropic",
+        "subagent_model": "claude-haiku-5-5",
+        "summary_mode": "semantic",
+        "sandbox": "workspace-write",
+        "web": {"mode": "auto", "max_searches": 2},
+        "max_steps": 12,
+        "max_calls": 24,
+        "max_parallel_reads": 6,
+        "max_output_tokens": 2048,
+        "turn_input_tokens": 50000,
+        "turn_output_tokens": 4096,
+        "turn_usd": "0.25",
+        "summary_usd": "0",
+        "run_usd": "2.5",
+        "max_retries": 3
+    })");
+    check(cfg.loaded && cfg.provider == "openai-chat" && cfg.model == "qwen2.5-coder", "bad provider/model");
+    check(cfg.base_url == "http://127.0.0.1:11434/v1" && cfg.price_per_mtok == "0,0,0", "bad base/price");
+    check(cfg.subagent_provider == "anthropic" && cfg.subagent_model == "claude-haiku-5-5", "bad subagent");
+    check(cfg.summary_mode == "semantic" && cfg.sandbox == "workspace-write", "bad mode/sandbox");
+    check(cfg.web_mode == "auto" && cfg.max_web_searches == 2);
+    check(!parse_user_config("{}").web_mode);
+    const auto enrolled = mint::change_model_preference("{}", "keychain", "google", "");
+    check(parse_user_config(enrolled).keychain_providers == std::vector<std::string>{"google"});
+    rejected(R"({"keychain_providers":["openai-chat"]})");
+    rejected(R"({"keychain_providers":["ollama"]})");
+    rejected(R"({"keychain_providers":"google"})");
+    rejected(R"({"provider":"google","provider":"openai"})");
+    mint::test::expect_error([] {
+        static_cast<void>(mint::change_model_preference(R"({"base_url":"https://gateway.invalid/v1"})",
+                                                       "default", "google", "gemini-test"));
+    });
+    check(!parse_user_config(R"({"web":{"mode":"ask"}})").max_web_searches);
+    const auto search_only = parse_user_config(R"({"web":{"max_searches":1}})");
+    check(!search_only.web_mode && search_only.max_web_searches == 1);
+    check(parse_user_config(R"({"web":{"max_searches":0}})").max_web_searches == 0);
+    check(parse_user_config(R"({"web":{"max_searches":8,"mode":"ask"}})").max_web_searches == 8);
+    check(parse_user_config(R"({"web":{"mode":"ask"}})").web_mode == "ask");
+    check(parse_user_config(R"({"web":{"mode":"off"}})").web_mode == "off");
+    check(cfg.max_steps == 12 && cfg.max_calls == 24 && cfg.max_parallel_reads == 6, "bad counts");
+    check(cfg.max_output_tokens == 2048 && cfg.turn_input_tokens == 50000 && cfg.turn_output_tokens == 4096, "bad tokens");
+    check(cfg.turn_usd == "0.25" && cfg.summary_usd == "0" && cfg.run_usd == "2.5", "bad usd");
+    check(cfg.max_retries == 3, "bad max_retries");
+    check(parse_user_config(R"({"max_retries":0})").max_retries == 0, "max_retries 0 rejected");
+    check(parse_user_config(R"({"max_retries":5})").max_retries == 5, "max_retries 5 rejected");
+    check(parse_user_config(R"({"max_subagents":4,"reasoning_effort":"high"})").max_subagents == 4, "max_subagents rejected");
+    check(parse_user_config(R"({"reasoning_effort":"low"})").reasoning_effort == "low", "reasoning_effort rejected");
+    check(parse_user_config(R"({"reasoning_effort":"xhigh"})").reasoning_effort == "xhigh", "xhigh rejected");
+
+    // Reject privileged keys, credentials, ambiguous web modes and out-of-range values.
+    // 拒绝提权字段、凭据、含义不清的联网模式及越界数值。
+    for (const auto* bad : {
+             R"([])",
+             R"({broken)",
+             R"({"nested":{}})",
+             R"({"edit":true})",
+             R"({"shell":true})",
+             R"({"api_key":"sk-secret"})",
+             R"({"openai_api_key":"sk-secret"})",
+             R"({"anthropic_api_key":"sk-secret"})",
+             R"({"gemini_api_key":"sk-secret"})",
+             R"({"mint_chat_api_key":"sk-secret"})",
+             R"({"max_retries":6})",
+             R"({"unknown_field":"x"})",
+             R"({"summary_mode":"auto"})",
+             R"({"sandbox":"yolo"})",
+             R"({"web_mode":"auto"})",
+             R"({"web":"ask"})",
+             R"({"web":true})",
+             R"({"web":null})",
+             R"({"web":[]})",
+             R"({"web":{}})",
+             R"({"web":{"enabled":true}})",
+             R"({"web":{"mode":"on"}})",
+             R"({"web":{"mode":"always"}})",
+             R"({"web":{"mode":"AUTO"}})",
+             R"({"web":{"mode":false}})",
+             R"({"web":{"mode":null}})",
+             R"({"web":{"mode":{"value":"auto"}}})",
+             R"({"web":{"mode":"auto","allow":["example.org"]}})",
+             R"({"web":{"mode":"ask","api_key":"secret"}})",
+             R"({"web":{"mode":"off","mode":"auto"}})",
+             R"({"max_web_searches":1})",
+             R"({"web":{"max_searches":-1}})",
+             R"({"web":{"max_searches":9}})",
+             R"({"web":{"max_searches":1.0}})",
+             R"({"web":{"max_searches":"1"}})",
+             R"({"web":{"max_searches":true}})",
+             R"({"web":{"max_searches":null}})",
+             R"({"web":{"max_searches":1,"mode":"on"}})",
+             R"({"web":{"max_searches":1,"mode":"ask","extra":false}})",
+             R"({"web":{"max_searches":0,"mode":"auto","max_searches":1}})",
+             R"({"web":{"mode":"off"},"max_steps":8,"web":{"mode":"auto"}})",
+             R"({"max_steps":0})",
+             R"({"max_steps":65})",
+             R"({"max_calls":257})",
+             R"({"max_parallel_reads":9})",
+             R"({"max_subagents":0})",
+             R"({"max_subagents":9})",
+             R"({"reasoning_effort":"ultra"})",
+             R"({"max_output_tokens":15})",
+             R"({"turn_usd":"0"})",
+             R"({"price_per_mtok":"bad"})",
+         }) {
+        rejected(bad);
+    }
+
+    // Structured settings.json parsing, trust gating, and command rule matching.
+    // 结构化 settings.json 解析、信任隔离与命令权限规则匹配。
+    const auto parsed = parse_settings(R"({
+        "skills": ["review"],
+        "permissions": {"allow_commands": ["git status"], "deny_commands": ["rm -rf"]},
+        "mcp_servers": {"docs": {"command": ["python3", "srv.py"], "allowed_tools": ["lookup"], "timeout_seconds": 10}},
+        "lsp_servers": {"cpp": {"command": ["clangd"], "extensions": [".CPP", ".h"]}},
+        "hooks": {"post_tool": "echo ok"}
+    })", true);
+    check(parsed.skills == std::vector<std::string>({"review"}), "bad skills");
+    check(parsed.mcp_servers.size() == 1 && parsed.mcp_servers[0].name == "docs" &&
+          parsed.mcp_servers[0].timeout_seconds == 10, "bad mcp server");
+    check(parsed.lsp_servers.size() == 1 && parsed.lsp_servers[0].extensions[0] == ".cpp", "bad lsp ext");
+    check(parsed.hooks.at("post_tool") == "echo ok", "bad hook");
+
+    const auto untrusted = parse_settings(R"({
+        "skills": ["proj"],
+        "permissions": {"allow_commands": ["npm test"], "deny_commands": ["curl"]},
+        "hooks": {"pre_tool": "evil"}
+    })", false);
+    check(untrusted.project_skipped_privileged && untrusted.skills == std::vector<std::string>({"proj"}) &&
+          untrusted.permissions.deny_commands == std::vector<std::string>({"curl"}) &&
+          untrusted.permissions.allow_commands.empty() && untrusted.hooks.empty(),
+          "untrusted project settings leaked privileged keys");
+
+    check(command_matches_rule("git status --short", "git status"), "prefix rule failed");
+    check(command_matches_rule("  git status", "git status"), "leading space match failed");
+    check(!command_matches_rule("git status2", "git status"), "word boundary failed");
+    check(command_allowed_by_rule("git status --short", "git status"));
+    check(!command_allowed_by_rule("git status && echo next", "git status"));
+    check(command_allowed_by_rule("git status && echo next", "git status && echo next"));
+    check(!command_allowed_by_rule("   ", " "));
+    check(command_matches_rule("rm -rf /", "rm -rf"), "deny prefix failed");
+
+    mint::test::TempDir dir("settings");
+    const auto home = dir.path / "home";
+    const auto proj = dir.path / "proj";
+    std::filesystem::create_directories(home);
+    std::filesystem::create_directories(proj / ".mint");
+    mint::test::write_file(home / "settings.json", R"({"permissions":{"allow_commands":["git status"]}})");
+    mint::test::write_file(proj / ".mint" / "settings.json", R"({
+        "skills": ["proj-skill"],
+        "permissions": {"allow_commands": ["ctest"], "deny_commands": ["sudo"]},
+        "hooks": {"post_tool": "true"}
+    })");
+    const mint::test::EnvVar home_env("MINT_HOME", home);
+    mint::test::write_file(home / "config.json", R"({"web":{"mode":"off","max_searches":0}})");
+    const auto loaded = load_user_config();
+    check(loaded.web_mode == "off" && loaded.max_web_searches == 0);
+    const auto safe = load_settings(proj, false);
+    check(safe.user_loaded && safe.project_loaded && safe.project_skipped_privileged, "flags mismatch");
+    check(safe.permissions.allow_commands == std::vector<std::string>({"git status"}), "untrusted allow leaked");
+    check(safe.permissions.deny_commands == std::vector<std::string>({"sudo"}), "deny missing");
+    check(safe.hooks.empty(), "untrusted hook leaked");
+    const auto trusted = load_settings(proj, true);
+    check(trusted.user_allow_rules == 1 && trusted.user_deny_rules == 0, "wrong permission provenance");
+    const auto files = parse_settings(R"({"permissions":{"allow_edits":["src/main.cpp"],"deny_edits":["a.cpp"]}})", false);
+    check(files.project_skipped_privileged && files.permissions.allow_edits.empty() &&
+          files.permissions.deny_edits == std::vector<std::string>{"a.cpp"}, "untrusted file approval");
+    for (const auto* name : {"../main.cpp", ".hidden", "src/./main.cpp", "src/*", "src//x", "/tmp/main"}) {
+        mint::test::expect_error([&] {
+            static_cast<void>(parse_settings(std::string(R"({"permissions":{"allow_edits":[")") + name + R"("]}})"));
+        });
+    }
+    check(!trusted.project_skipped_privileged && trusted.permissions.allow_commands.size() == 2 &&
+          trusted.hooks.contains("post_tool"), "trusted load failed");
+    mint::test::expect_error([] { static_cast<void>(parse_settings(R"({"unknown":1})")); });
+    mint::test::expect_error([] { static_cast<void>(parse_settings(R"({"lsp_servers":{"a":{"command":["x"],"extensions":["cpp"]}}})")); });
+
+    const auto http_mcp = parse_settings(R"({
+        "mcp_servers": {
+            "remote": {"url": "https://example.com/mcp", "allowed_tools": ["search"], "timeout_seconds": 8}
+        }
+    })", true);
+    check(http_mcp.mcp_servers.size() == 1 && http_mcp.mcp_servers[0].url == "https://example.com/mcp" &&
+          http_mcp.mcp_servers[0].command.empty() && http_mcp.mcp_servers[0].timeout_seconds == 8,
+          "HTTP MCP settings parse failed");
+    const auto untrusted_http = parse_settings(R"({
+        "mcp_servers": {"remote": {"url": "https://example.com/mcp", "allowed_tools": ["search"]}}
+    })", false);
+    check(untrusted_http.project_skipped_privileged && untrusted_http.mcp_servers.empty(),
+          "Untrusted HTTP MCP server leaked");
+    mint::test::expect_error([] {
+        static_cast<void>(parse_settings(R"({"mcp_servers":{"both":{"command":["x"],"url":"https://a/mcp","allowed_tools":["t"]}}})"));
+    });
+    mint::test::expect_error([] {
+        static_cast<void>(parse_settings(R"({"mcp_servers":{"none":{"allowed_tools":["t"]}}})"));
+    });
+
+    // MCP HTTP custom headers and bearer_token_env validation.
+    // MCP HTTP 自定义请求头与 bearer_token_env 校验。
+    const auto auth_mcp = parse_settings(R"({
+        "mcp_servers": {
+            "authed": {
+                "url": "https://example.com/mcp",
+                "headers": {"X-Mint-Test": "wave7"},
+                "bearer_token_env": "MY_MCP_TOKEN",
+                "allowed_tools": ["search"]
+            }
+        }
+    })", true);
+    check(auth_mcp.mcp_servers.size() == 1 &&
+          auth_mcp.mcp_servers[0].headers.at("X-Mint-Test") == "wave7" &&
+          auth_mcp.mcp_servers[0].bearer_token_env == "MY_MCP_TOKEN",
+          "MCP HTTP headers/bearer_token_env parse failed");
+    const auto untrusted_auth = parse_settings(R"({
+        "mcp_servers": {
+            "authed": {
+                "url": "https://example.com/mcp",
+                "headers": {"X-Mint-Test": "wave7"},
+                "bearer_token_env": "MY_MCP_TOKEN",
+                "allowed_tools": ["search"]
+            }
+        }
+    })", false);
+    check(untrusted_auth.project_skipped_privileged && untrusted_auth.mcp_servers.empty(),
+          "Untrusted authed MCP server leaked");
+    for (const auto* bad_mcp : {
+             R"({"mcp_servers":{"a":{"url":"https://e/mcp","headers":{"Authorization":"Bearer x"},"allowed_tools":["t"]}}})",
+             R"({"mcp_servers":{"a":{"url":"https://e/mcp","headers":{"Content-Type":"text/plain"},"allowed_tools":["t"]}}})",
+             R"({"mcp_servers":{"a":{"url":"https://e/mcp","headers":{"Mcp-Session-Id":"s"},"allowed_tools":["t"]}}})",
+             R"({"mcp_servers":{"a":{"url":"https://e/mcp","bearer_token_env":"1BAD","allowed_tools":["t"]}}})",
+             R"({"mcp_servers":{"a":{"command":["x"],"headers":{"X-A":"1"},"allowed_tools":["t"]}}})",
+             R"({"mcp_servers":{"a":{"command":["x"],"bearer_token_env":"TOKEN","allowed_tools":["t"]}}})",
+         }) {
+        mint::test::expect_error([&] { static_cast<void>(parse_settings(bad_mcp, true)); });
+    }
+}
