@@ -13,8 +13,14 @@ mint_add_library(mint_cli
     commands/checkpoint_args.cpp
     commands/cli_options.cpp
     commands/registry.cpp
+    commands/model_commands.cpp
+    commands/reasoning.cpp
     input/input_editor.cpp
+    input/model_picker.cpp
+    input/picker_view.cpp
+    input/prompt.cpp
     output/budget.cpp
+    output/catalog.cpp
     output/display.cpp
     output/help.cpp
     output/json_events.cpp
