@@ -95,7 +95,11 @@ std::string Workspace::read_file(const std::string& relative, std::size_t offset
     // Remember the observed content hash so later edits can detect external modifications.
     // 记录本次读取的内容哈希，便于后续编辑检测磁盘上的外部修改。
     record_read(path.lexically_relative(root_path()), text);
+    return numbered_lines(text, offset, limit, cancelled);
+}
 
+std::string workspace_detail::numbered_lines(std::string_view text, std::size_t offset, std::size_t limit,
+                                             const std::function<bool()>& cancelled) {
     std::string result;
     Lines line{text};
     while (line.next(cancelled)) {

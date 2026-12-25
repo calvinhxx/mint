@@ -97,9 +97,9 @@ private:
                 const auto name = utf8(it->path().filename());
                 if (!visible(name) || unsafe_display(name) || name.find_first_of(" \t@:") != name.npos) continue;
                 std::error_code error;
-                const auto status = it->symlink_status(error);
-                const bool folder = fs::is_directory(status);
-                if (error || (folder ? build_directory(name) : !fs::is_regular_file(status))) continue;
+                const auto type = entry_type(*it, error);
+                const bool folder = type == fs::file_type::directory;
+                if (error || (folder ? build_directory(name) : type != fs::file_type::regular)) continue;
                 const auto rel = utf8(it->path().lexically_relative(root_));
                 bool ignored = false;
                 for (const auto* rules : ancestors_) ignored = rules->apply(rel, name, folder, ignored);

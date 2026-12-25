@@ -30,11 +30,14 @@ struct VerificationCheck {
     std::string command;
 };
 
+enum class SearchMode { Content, FilesWithMatches, Count };
+
 struct SearchOptions {
     bool case_sensitive = true;
     std::string glob{};
     bool regex = false;
     std::size_t context_lines = 0;
+    SearchMode mode = SearchMode::Content;
 };
 
 class Workspace {

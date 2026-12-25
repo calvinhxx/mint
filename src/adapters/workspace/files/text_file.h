@@ -22,6 +22,8 @@ struct SearchBudget {
 };
 
 bool valid_file_text(std::string_view text, const std::function<bool()>& cancelled);
+std::string numbered_lines(std::string_view text, std::size_t offset, std::size_t limit,
+                           const std::function<bool()>& cancelled);
 std::string load_text(const std::filesystem::path& path, const std::function<bool()>& cancelled,
                       SearchBudget* budget = nullptr);
 

@@ -164,13 +164,7 @@ void scan_root(const fs::path& container, const std::string& source,
 } // namespace（匿名命名空间）
 
 bool valid_skill_name(std::string_view name) noexcept {
-    if (name.empty() || name.size() > 48) return false;
-    for (const char ch : name) {
-        const bool ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
-                        (ch >= '0' && ch <= '9') || ch == '_' || ch == '-';
-        if (!ok) return false;
-    }
-    return true;
+    return valid_identifier(name);
 }
 
 std::vector<SkillInfo> discover_skills(const fs::path& root) {
@@ -249,6 +243,25 @@ std::string format_active_skills(const std::vector<SkillDocument>& skills) {
         out += skill.body;
         if (!out.ends_with('\n')) out.push_back('\n');
         out += "--- End of skill: " + skill.info.name + " ---\n";
+    }
+    return out;
+}
+
+std::string format_skill_catalog(const std::vector<SkillInfo>& skills) {
+    if (skills.empty()) return {};
+    constexpr std::size_t max_catalog_bytes = 4096;
+    constexpr std::string_view omitted_notice = "... (additional skills omitted)\n";
+    std::string out = "Available skills (call load_skill with a skill name to load its instructions on demand):\n";
+    for (const auto& skill : skills) {
+        std::string line = "- " + skill.name;
+        if (!skill.source.empty()) line += " (" + skill.source + ")";
+        if (!skill.description.empty()) line += ": " + truncate_line(skill.description, max_description_bytes);
+        line.push_back('\n');
+        if (out.size() + line.size() > max_catalog_bytes) {
+            if (out.size() + omitted_notice.size() <= max_catalog_bytes) out += omitted_notice;
+            break;
+        }
+        out += line;
     }
     return out;
 }

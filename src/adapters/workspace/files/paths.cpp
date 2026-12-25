@@ -3,8 +3,6 @@
 #include "core/cancellation.h"
 #include "core/text.h"
 
-#include <algorithm>
-#include <array>
 #include <iterator>
 #include <set>
 #include <stdexcept>
@@ -35,26 +33,13 @@ bool visible(std::string_view name) {
     return !name.starts_with('.') && is_text(name) && name.find_first_of("\r\n") == name.npos;
 }
 
-bool allowed_dot_component(std::string_view name, bool is_final) noexcept {
-    // Allow only explicit non-secret project config directories and dotfiles.
-    // 仅放行明确的非敏感项目配置目录与 dotfiles，继续拦截密钥与内部状态目录。
-    static constexpr std::array<std::string_view, 6> allowed_dirs = {
-        ".github", ".vscode", ".devcontainer", ".circleci", ".gitlab", ".buildkite"
-    };
-    if (std::ranges::find(allowed_dirs, name) != allowed_dirs.end()) return true;
-    if (!is_final) return false;
-    static constexpr std::array<std::string_view, 37> allowed_files = {
-        ".gitignore", ".gitattributes", ".gitmodules", ".editorconfig",
-        ".clang-format", ".clang-tidy", ".dockerignore",
-        ".prettierrc", ".prettierrc.json", ".prettierrc.yml", ".prettierrc.yaml", ".prettierignore",
-        ".eslintrc", ".eslintrc.json", ".eslintrc.yml", ".eslintrc.yaml", ".eslintignore",
-        ".stylelintrc", ".stylelintrc.json", ".babelrc",
-        ".nvmrc", ".node-version", ".python-version", ".ruby-version", ".tool-versions",
-        ".flake8", ".pylintrc", ".pre-commit-config.yaml", ".gitlab-ci.yml", ".travis.yml",
-        ".mailmap", ".npmignore", ".browserslistrc",
-        ".markdownlint.json", ".markdownlint.yaml", ".yamllint", ".yamllint.yml"
-    };
-    return std::ranges::find(allowed_files, name) != allowed_files.end();
+// Use the iterator's cached type when available. Test links first so they are never followed.
+// 优先复用目录迭代器缓存的类型。先检查符号链接，避免跟随链接。
+fs::file_type entry_type(const fs::directory_entry& entry, std::error_code& error) {
+    if (entry.is_symlink(error)) return fs::file_type::symlink;
+    if (!error && entry.is_directory(error)) return fs::file_type::directory;
+    if (!error && entry.is_regular_file(error)) return fs::file_type::regular;
+    return fs::file_type::unknown;
 }
 
 } // namespace workspace_detail（命名空间结束）
@@ -103,13 +88,13 @@ std::string Workspace::list_files(const std::string& relative, const std::functi
         auto name = utf8(entry.path().filename());
         if (!visible(name)) continue;
         std::error_code error;
-        const auto status = entry.symlink_status(error);
+        const auto type = entry_type(entry, error);
         if (error) {
             truncated = true;
             continue;
         }
-        if (fs::is_directory(status)) name += '/';
-        else if (!fs::is_regular_file(status)) continue;
+        if (type == fs::file_type::directory) name += '/';
+        else if (type != fs::file_type::regular) continue;
         if (names.size() == max_entries) {
             truncated = true;
             if (name >= *names.rbegin()) continue;

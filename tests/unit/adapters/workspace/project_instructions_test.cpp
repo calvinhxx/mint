@@ -1,5 +1,6 @@
 #include "workspace/project_instructions.h"
 #include "support/check.h"
+#include "support/environment.h"
 #include "support/files.h"
 #include "support/temp_dir.h"
 
@@ -91,6 +92,11 @@ void inheritance(const fs::path& root) {
     invalid_target(next, std::string_view("sub\0x", 5), true);
     invalid_target(next, "sub/not-found/file", true);
     invalid_target(next, std::string(4097, 'a'), true);
+    fs::create_directory(root / ".github");
+    write_file(root / ".github" / "AGENTS.md", "actions");
+    check(next(".github/.editorconfig", true).size() == 2);
+    for (const auto* path : {".github/.env", ".github/../file", ".mint", ".git", ".env"})
+        invalid_target(next, path, true);
 #ifdef _WIN32
     invalid_target(next, "C:root", true);
     invalid_target(next, "sub/AGENTS.md:stream", true);
@@ -104,6 +110,8 @@ void inheritance(const fs::path& root) {
     fs::rename(root / "moved", sub);
     fs::create_symlink(sub / "AGENTS.md", sub / "link");
     invalid_target(next, "sub/link", true);
+    fs::create_symlink(sub / "AGENTS.md", root / ".gitignore");
+    invalid_target(next, ".gitignore");
     fs::remove(deep / "AGENTS.md");
     fs::create_symlink(sub / "AGENTS.md", deep / "AGENTS.md");
     invalid_rules(root, "sub/lib/示例", "links");
@@ -118,6 +126,34 @@ void inheritance(const fs::path& root) {
     invalid_rules(root, "sub/lib/示例", "32 KiB");
     write_file(sub / "AGENTS.md", limit + "x");
     invalid_rules(root, "sub", "16 KiB");
+}
+
+void global_and_claude_fallback(const fs::path& base) {
+    const auto home = base / "mint-home";
+    const auto ws = base / "claude-project";
+    fs::create_directories(home);
+    fs::create_directories(ws / "only-claude");
+    fs::create_directories(ws / "both");
+    const mint::test::EnvVar mint_home("MINT_HOME", home);
+    write_file(home / "AGENTS.md", "global rule");
+    write_file(ws / "CLAUDE.md", "root claude");
+    write_file(ws / "only-claude" / "CLAUDE.md", "sub claude");
+    write_file(ws / "only-claude" / "a.txt", "ok");
+    write_file(ws / "both" / "AGENTS.md", "   ");
+    write_file(ws / "both" / "CLAUDE.md", "ignored claude");
+    write_file(ws / "both" / "b.txt", "ok");
+
+    const auto resolve = make_project_resolver(ws);
+    const auto sub = resolve("only-claude/a.txt", false);
+    check(sub.size() == 3);
+    check(sub[0].path == "~/.mint/AGENTS.md" && sub[0].text == "global rule");
+    check(sub[1].path == "CLAUDE.md" && sub[1].text == "root claude");
+    check(sub[2].path == "only-claude/CLAUDE.md" && sub[2].text == "sub claude");
+
+    // An existing AGENTS.md (even whitespace-only) prevents fallback to CLAUDE.md.
+    // 即使 AGENTS.md 仅包含空白，也不再回退读取 CLAUDE.md。
+    const auto both = resolve("both/b.txt", false);
+    check(both.size() == 3 && both[2].path == "both/AGENTS.md" && both[2].text.empty());
 }
 
 } // namespace（匿名命名空间）
@@ -183,5 +219,9 @@ int main() {
     fs::remove(file);
 #endif
     check(!load_project_instructions(root));
-    inheritance(root);
+    {
+        const mint::test::EnvVar empty_home("MINT_HOME", temp.path / "empty-home");
+        inheritance(root);
+    }
+    global_and_claude_fallback(temp.path);
 }

@@ -31,6 +31,7 @@ class CoverageTest(unittest.TestCase):
             ("linux", "core", "embedded_runtime"),
             ("linux", "core", "build_options"),
             ("win32", "core", "keychain"),
+            ("linux", "core", "agents"),
             ("win32", "no-shell", "desktop"),
             ("win32", "no-shell", "mcp_client"),
         ):

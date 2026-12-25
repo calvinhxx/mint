@@ -1,6 +1,7 @@
 #include "workspace/project_instructions.h"
 #include "core/text.h"
 #include "files/paths.h"
+#include "platform/paths.h"
 
 #include <cstdint>
 #include <map>
@@ -111,6 +112,19 @@ std::optional<std::string> read_rules(const File& file) {
     return bytes;
 }
 
+struct DirRules {
+    std::string filename = "AGENTS.md";
+    std::optional<std::string> text;
+};
+
+std::optional<std::string> read_global_rules() {
+    const auto home = platform::mint_home();
+    if (!home || home->empty() || !home->is_absolute() ||
+        home->native().find('\0') != fs::path::string_type::npos)
+        return std::nullopt;
+    return read_rules(File(open_rules(*home / "AGENTS.md")));
+}
+
 // Only descend into actual directories. A final regular file uses its parent's rules.
 // 只进入真实目录。若目标是普通文件，则采用其父目录的规则。
 using DirectoryId = std::pair<std::uint64_t, std::uint64_t>;
@@ -158,7 +172,13 @@ public:
         return true;
     }
 
-    std::optional<std::string> read() const { return read_rules(File(open_rules(path_ / "AGENTS.md"))); }
+    DirRules read() const {
+        if (auto agents = read_rules(File(open_rules(path_ / "AGENTS.md"))))
+            return {"AGENTS.md", std::move(agents)};
+        if (auto claude = read_rules(File(open_rules(path_ / "CLAUDE.md"))))
+            return {"CLAUDE.md", std::move(claude)};
+        return {"AGENTS.md", std::nullopt};
+    }
 };
 #else
 constexpr auto directory_flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW;
@@ -199,7 +219,13 @@ public:
         return true;
     }
 
-    std::optional<std::string> read() const { return read_rules(File(open_rules("AGENTS.md", directory()))); }
+    DirRules read() const {
+        if (auto agents = read_rules(File(open_rules("AGENTS.md", directory()))))
+            return {"AGENTS.md", std::move(agents)};
+        if (auto claude = read_rules(File(open_rules("CLAUDE.md", directory()))))
+            return {"CLAUDE.md", std::move(claude)};
+        return {"AGENTS.md", std::nullopt};
+    }
 };
 #endif
 
@@ -207,7 +233,9 @@ struct Snapshot {
     explicit Snapshot(const fs::path& path) : root(path) {}
     Root root;
     std::mutex mutex;
-    std::map<std::string, std::optional<std::string>> files;
+    bool global_loaded = false;
+    std::optional<std::string> global_text;
+    std::map<std::string, DirRules> files;
     std::map<std::pair<std::string, DirectoryId>, std::string> spellings;
 
     ProjectRules resolve(std::string_view relative, bool create) {
@@ -219,6 +247,21 @@ struct Snapshot {
         Cursor cursor(root);
         ProjectRules rules;
         std::size_t bytes = 0;
+        {
+            // Load ~/.mint/AGENTS.md once per snapshot ahead of project root instructions.
+            // 每轮快照仅加载一次 ~/.mint/AGENTS.md，置于项目根目录规则之前。
+            const std::lock_guard lock(mutex);
+            if (!global_loaded) {
+                global_loaded = true;
+                global_text = read_global_rules();
+            }
+            if (global_text && !global_text->empty()) {
+                bytes += global_text->size();
+                if (bytes > max_project_context_bytes)
+                    throw std::runtime_error("Combined AGENTS.md guidance exceeds 32 KiB.");
+                rules.push_back({"~/.mint/AGENTS.md", *global_text});
+            }
+        }
         std::string prefix;
         const auto append = [&](const std::string& component) {
             // Share first observations across workers, including the absence of a file.
@@ -232,31 +275,35 @@ struct Snapshot {
                 else prefix += component;
                 prefix += '/';
             }
-            const auto name = prefix + "AGENTS.md";
-            auto it = files.find(name);
+            auto it = files.find(prefix);
             if (it == files.end()) {
                 try {
-                    it = files.emplace(name, cursor.read()).first;
+                    it = files.emplace(prefix, cursor.read()).first;
                 } catch (const std::runtime_error& error) {
+                    const auto name = prefix + "AGENTS.md";
                     if (name == "AGENTS.md") throw;
                     throw std::runtime_error(name + "  " + error.what());
                 }
             }
-            const auto& text = it->second;
+            const auto& text = it->second.text;
             if (!text) return;
             bytes += text->size();
             if (bytes > max_project_context_bytes)
                 throw std::runtime_error("Combined AGENTS.md guidance exceeds 32 KiB.");
-            rules.push_back({name, *text});
+            rules.push_back({prefix + it->second.filename, *text});
         };
         append({});
         std::size_t depth = 0;
         for (auto next = path.begin(); next != path.end();) {
             const auto part = *next++;
             if (part.empty() || part == ".") continue;
-            if (part.native().front() == '.' || part.has_root_path() || ++depth > 128) invalid_path();
-            if (!cursor.descend(part, next == path.end(), create)) break;
-            append(workspace_detail::utf8(part));
+            if (part.has_root_path() || ++depth > 128) invalid_path();
+            const bool last = next == path.end();
+            const auto component = workspace_detail::utf8(part);
+            if (component.starts_with('.') && !workspace_detail::allowed_dot_component(component, last))
+                invalid_path();
+            if (!cursor.descend(part, last, create)) break;
+            append(component);
         }
         return rules;
     }

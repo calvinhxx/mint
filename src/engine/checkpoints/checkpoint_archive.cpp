@@ -1,5 +1,6 @@
 #include "checkpoints/checkpoint_archive.h"
 #include "checkpoints/checkpoint_hunks.h"
+#include "core/project_path.h"
 #include "core/text.h"
 
 #include <algorithm>
@@ -24,12 +25,7 @@ bool CheckpointArchive::valid_path(std::string_view path) {
         path.find_first_of("\r\n\t") != path.npos) return false;
     if constexpr (std::filesystem::path::preferred_separator == '\\')
         if (path.find_first_of("\\:") != path.npos) return false;
-    for (;;) {
-        if (path.empty() || path.front() == '.' || path.front() == '/') return false;
-        const auto slash = path.find('/');
-        if (slash == path.npos) return true;
-        path.remove_prefix(slash + 1);
-    }
+    return project_path::valid_components(path);
 }
 
 bool ArchivedEdit::matches_expected(std::string_view bytes) const {

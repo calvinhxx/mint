@@ -73,4 +73,18 @@ int main() {
         try { static_cast<void>(mint::load_skill(ws, "link-skill")); } catch (const std::runtime_error&) { link_rejected = true; }
         check(link_rejected, "Symlinked SKILL.md accepted");
     }
+
+    // Verify progressive skill catalog formatting and 4 KiB cap.
+    // 验证渐进式技能目录格式化及 4 KiB 上限。
+    check(mint::format_skill_catalog({}).empty(), "Empty skill catalog should be empty");
+    const auto catalog = mint::format_skill_catalog(found);
+    check(catalog.find("load_skill") != std::string::npos &&
+          catalog.find("shared (project): Project override") != std::string::npos &&
+          catalog.find("user-only (user): Helper workflow") != std::string::npos,
+          "Skill catalog missing entries");
+    std::vector<mint::SkillInfo> many;
+    for (int i = 0; i < 60; ++i)
+        many.push_back({"skill-" + std::to_string(i), std::string(120, 'd'), "project", 100});
+    const auto bounded = mint::format_skill_catalog(many);
+    check(!bounded.empty() && bounded.size() <= 4096, "Skill catalog exceeded 4 KiB bound");
 }

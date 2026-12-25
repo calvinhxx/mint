@@ -28,5 +28,6 @@ bool valid_skill_name(std::string_view name) noexcept;
 std::vector<SkillInfo> discover_skills(const std::filesystem::path& root);
 SkillDocument load_skill(const std::filesystem::path& root, std::string_view name);
 std::string format_active_skills(const std::vector<SkillDocument>& skills);
+std::string format_skill_catalog(const std::vector<SkillInfo>& skills);
 
 } // namespace mint（命名空间结束）

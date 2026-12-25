@@ -71,7 +71,7 @@ if(TARGET mint_logging)
 endif()
 
 mint_unit(workspace_tools workspace_tools)
-foreach(name IN ITEMS workspace skills project_instructions checkpoint)
+foreach(name IN ITEMS workspace skills agents project_instructions checkpoint)
     mint_unit(workspace ${name})
 endforeach()
 foreach(name IN ITEMS edit checkpoint_diff hunk_merge)

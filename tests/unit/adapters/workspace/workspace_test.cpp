@@ -178,12 +178,17 @@ int main() {
     fs::create_directories(root / "src" / "build");
     std::ofstream(root / "src" / "build" / "generated") << "private";
     std::ofstream(root / "binary", std::ios::binary) << std::string("private\n\0", 9);
+    // Parent walks still skip build directories, while explicit paths inside them are searchable.
+    // 从父目录遍历时仍跳过构建目录，但显式指定构建目录内的路径时允许搜索。
     check(workspace.search(".", "private") == "No matches.\n");
-    check(workspace.search("src/build", "private") == "No matches.\n");
-    check(workspace.search("src/build/generated", "private") == "No matches.\n");
-    fs::create_directories(root / "src" / "BUILD");
-    std::ofstream(root / "src" / "BUILD" / "upper") << "private";
-    check(workspace.search("src/BUILD", "private") == "No matches.\n");
+    check(workspace.search("src/build", "private") == "src/build/generated:1: private\n");
+    check(workspace.search("src/build/generated", "private") == "src/build/generated:1: private\n");
+    check(workspace.find_files("src/build") == "src/build/generated\n");
+    // Use a separate parent directory so case-insensitive NTFS does not merge src/build and src/BUILD.
+    // 使用独立父目录，避免大小写不敏感的 NTFS 将 src/build 与 src/BUILD 合并。
+    fs::create_directories(root / "src" / "other" / "BUILD");
+    std::ofstream(root / "src" / "other" / "BUILD" / "upper") << "private";
+    check(workspace.search("src/other/BUILD", "private") == "src/other/BUILD/upper:1: private\n");
     check(workspace.search("src", "private") == "No matches.\n");
 #ifndef _WIN32
     auto restricted = root / "src" / "restricted";
@@ -454,4 +459,36 @@ int main() {
         static_cast<void>(lru_ws.apply({"b_cold", "v2", "v3"}, approve_yes));
         check(lru_ws.read_file("b_cold") == "1: v3\n");
     }
+
+    // Search output modes (FilesWithMatches, Count) and deterministic parallel scanning (>= 16 files).
+    // 搜索输出模式（FilesWithMatches、Count）与确定性并行扫描（>= 16 个文件）。
+    const auto par_dir = root / "parallel_ws";
+    fs::create_directory(par_dir);
+    std::string expected_files;
+    std::string expected_counts;
+    std::string expected_content;
+    for (int i = 0; i < 24; ++i) {
+        const auto name = (i < 10 ? "f0" : "f") + std::to_string(i) + ".txt";
+        std::ofstream out(par_dir / name);
+        if (i % 3 == 0) {
+            out << "alpha NeedleToken\nmiddle\nbeta NeedleToken\n";
+            expected_files += name + "\n";
+            expected_counts += name + ": 2\n";
+            expected_content += name + ":1: alpha NeedleToken\n" + name + ":3: beta NeedleToken\n";
+        } else {
+            out << "unrelated content\n";
+        }
+    }
+    const mint::Workspace par_ws(par_dir);
+    mint::SearchOptions content_opts;
+    content_opts.mode = mint::SearchMode::Content;
+    mint::SearchOptions files_opts;
+    files_opts.mode = mint::SearchMode::FilesWithMatches;
+    mint::SearchOptions count_opts;
+    count_opts.mode = mint::SearchMode::Count;
+    check(par_ws.search(".", "NeedleToken", 30, {}, content_opts) == expected_content);
+    check(par_ws.search(".", "NeedleToken", 30, {}, files_opts) == expected_files);
+    check(par_ws.search(".", "NeedleToken", 30, {}, count_opts) == expected_counts);
+    check(par_ws.search(".", "NeedleToken", 2, {}, files_opts) == "f00.txt\nf03.txt\n[search truncated]\n");
+    check(par_ws.search(".", "NeedleToken", 2, {}, count_opts) == "f00.txt: 2\nf03.txt: 2\n[search truncated]\n");
 }
