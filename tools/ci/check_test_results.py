@@ -17,12 +17,12 @@ BASE = set("""
     parallel_events event_stream paths keychain desktop workspace skills agents workspace_tools edit checkpoint checkpoint_diff hunk_merge worker_merge worker_batch project_instructions
 """.split())
 CLI = set("""
-    serve_cli prompt_urls web_input web_search search_results mcp_http_cli
+    serve_cli jsonrpc worker_controls prompt_urls web_input web_search search_results mcp_http_cli headless_edit
     stdio_command http logging_host provider_usage gemini_usage input_reservation usage_display
     logging log_bridge logging_cli cli_options json_events json_cli output_schema output_schema_cli mcp_client lsp_client skills_cli mentions_cli user_config user_config_cli checkpoint_args input_editor model_picker trace_display tool_json model_capabilities
     model_pricing models_dev_cache models_dev_pricing model_registry session_store checkpoint_codec turn_journal undo_journal session_sync help
     cli build_info doctor discovery registry sessions budget context long_context semantic_summary project_context scoped_instructions plan_cli task_progress checks parallel_cli
-    delegate_cli delegate_budget parallel_delegation provider_cli provider_budget compatible chat_completions
+    delegate_cli delegate_budget parallel_delegation durable_task worker_profiles worker_plan delegate_edit provider_cli provider_budget compatible chat_completions
     anthropic_cli anthropic_mixed parallel_mixed gemini_cli tls
 """.split())
 PTY = {"edit_cli", "checkpoint_cli", "checkpoint_resume", "checkpoint_crash", "undo_resume",
@@ -42,7 +42,7 @@ def expected(profile, platform):
                 "shell_cli", "verification_cli", "task_execution", "review_cli", "spill_jobs_cli", "hooks_cli"})
     if profile != "core":
         names.update(CLI)
-        names.update({"windows_console", "windows_turn_input"} if platform == "win32" else PTY)
+        names.update({"windows_console", "windows_turn_input", "windows_tui"} if platform == "win32" else PTY)
         if platform == "darwin":
             names.add("system_curl")
     return names
