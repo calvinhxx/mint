@@ -24,22 +24,6 @@ std::string lower_ascii(std::string_view input) {
     return out;
 }
 
-bool valid_header_name(std::string_view name) noexcept {
-    if (name.empty() || name.size() > 128) return false;
-    for (const char ch : name) {
-        const bool ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
-                        (ch >= '0' && ch <= '9') || ch == '-' || ch == '_';
-        if (!ok) return false;
-    }
-    return true;
-}
-
-bool is_reserved_transport_header(std::string_view lower_name) noexcept {
-    return lower_name == "host" || lower_name == "content-length" || lower_name == "content-type" ||
-           lower_name == "accept" || lower_name == "mcp-session-id" ||
-           lower_name == "transfer-encoding" || lower_name == "connection";
-}
-
 Json tool_value_to_json(const ToolValue& value) {
     if (const auto* s = std::get_if<std::string>(&value)) return *s;
     if (const auto* i = std::get_if<std::int64_t>(&value)) return *i;
@@ -109,9 +93,9 @@ void validate_http_headers(const McpServerConfig& config) {
         if (colon == header.npos || colon == 0)
             throw std::runtime_error("Invalid MCP HTTP header format.");
         const auto name = std::string_view(header).substr(0, colon);
-        if (!valid_header_name(name))
+        if (!mint::valid_header_name(name))
             throw std::runtime_error("Invalid MCP HTTP header name.");
-        if (is_reserved_transport_header(lower_ascii(name)))
+        if (mint::is_reserved_http_header(lower_ascii(name)))
             throw std::runtime_error("MCP HTTP header overrides a reserved transport header.");
     }
 }
@@ -140,9 +124,10 @@ Json Channel::request(std::string_view method, const Json& params, const std::fu
         {"params", params},
     };
     if (http_client) return http_result(post(message, cancelled), id);
+    const auto deadline = StdioProcess::Clock::now() + config.timeout;
     stdio_transport->write_frame(message.dump(), config.timeout, cancelled);
     for (std::size_t skipped = 0; skipped <= max_notifications_skipped; ++skipped) {
-        const auto raw = stdio_transport->read_frame(config.timeout, max_rpc_line_bytes, cancelled);
+        const auto raw = stdio_transport->read_frame(stdio_transport->remaining(deadline), max_rpc_line_bytes, cancelled);
         const auto response = Json::parse(raw, nullptr, false);
         if (response.is_discarded() || !response.is_object())
             throw std::runtime_error("MCP server returned invalid JSON-RPC data.");
@@ -154,7 +139,7 @@ Json Channel::request(std::string_view method, const Json& params, const std::fu
                                    ? Json{{"jsonrpc", "2.0"}, {"id", response["id"]}, {"result", Json::object()}}
                                    : Json{{"jsonrpc", "2.0"}, {"id", response["id"]},
                                           {"error", {{"code", -32601}, {"message", "Method not supported"}}}};
-            stdio_transport->write_frame(reply.dump(), config.timeout, cancelled);
+            stdio_transport->write_frame(reply.dump(), stdio_transport->remaining(deadline), cancelled);
             continue;
         }
         if (!response.contains("id") || response["id"].is_null()) continue;

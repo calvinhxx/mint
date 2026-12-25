@@ -3,6 +3,7 @@
 #include "support/files.h"
 #include "support/temp_dir.h"
 
+#include <cctype>
 #include <filesystem>
 #include <source_location>
 #include <string>
@@ -39,6 +40,23 @@ int main() {
 
     const auto rel = mint::uri_to_workspace_relative(uri, canonical_root);
     check(rel.has_value() && *rel == "src/my file.cpp", "Failed to map workspace URI back to relative path");
+    const auto unicode = canonical_root / u8"src/中文 #1.cpp";
+    mint::test::write_file(unicode, "int y;\n");
+    const auto unicode_uri = mint::path_to_file_uri(unicode);
+    check(unicode_uri.ends_with("%20%231.cpp"), "File name should escape spaces and fragments");
+    check(mint::uri_to_workspace_relative(unicode_uri, canonical_root) == "src/中文 #1.cpp");
+    check(mint::uri_to_workspace_relative("file://localhost" + unicode_uri.substr(7), canonical_root) ==
+          "src/中文 #1.cpp");
+    if constexpr (fs::path::preferred_separator == '\\') {
+        if (canonical_root.root_name().native().size() == 2) {
+            auto encoded = uri;
+            encoded.replace(encoded.find(':', 7), 1, "%3A");
+            encoded[8] = static_cast<char>(std::tolower(static_cast<unsigned char>(encoded[8])));
+            check(mint::uri_to_workspace_relative(encoded, canonical_root) == rel);
+            check(!mint::uri_to_workspace_relative(encoded + "%3Astream", canonical_root));
+        }
+    }
+    check(!mint::uri_to_workspace_relative(uri + "%FF", canonical_root));
     check(!mint::uri_to_workspace_relative("file:///etc/passwd", canonical_root).has_value(),
            "External URI should be rejected");
     check(!mint::uri_to_workspace_relative("http://example.com/a.cpp", canonical_root).has_value(),

@@ -12,16 +12,21 @@
 
 namespace mint {
 
-// Read-only stdio or Streamable HTTP MCP server configuration. Keep nlohmann/json out of this public header.
-// 只读标准输入输出或 Streamable HTTP MCP 服务器配置。公开头文件不暴露 nlohmann/json。
+// Stdio or Streamable HTTP MCP server configuration. Keep nlohmann/json out of this public header.
+// 标准输入输出或 Streamable HTTP MCP 服务器配置。公开头文件不暴露 nlohmann/json。
 struct McpServerConfig {
     std::string server_name;
     std::vector<std::string> command;
     std::string url;
     std::vector<std::string> headers;
+    // Allow exact tool names or {"*"} to register all discovered tools (capped per server).
+    // 允许指定精确工具名，或使用 {"*"} 注册全部发现的工具（受单服务数量上限约束）。
     std::vector<std::string> allowed_tools;
     std::chrono::milliseconds timeout{std::chrono::seconds(15)};
     std::size_t max_output_bytes = 16 * 1024;
+    // Required before invoking any MCP tool not marked readOnlyHint=true.
+    // 调用未标记 readOnlyHint=true 的 MCP 工具前必须通过此审批回调。
+    std::function<bool(std::string_view tool, std::string_view preview)> approve_tool{};
 };
 
 // Parse an MCP launch command into argv tokens without invoking a shell.

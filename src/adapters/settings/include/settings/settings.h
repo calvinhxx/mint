@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <string>
 #include <string_view>
@@ -52,6 +53,9 @@ struct Settings {
 
 Settings parse_settings(std::string_view text, bool allow_privileged = true);
 Settings load_settings(const std::filesystem::path& workspace_root, bool trust_project = false);
+bool is_edit_glob_pattern(std::string_view pattern) noexcept;
+using EditRuleMatcher = std::function<bool(std::string_view path, bool exact_only)>;
+EditRuleMatcher compile_edit_rules_matcher(const std::vector<std::string>& patterns);
 bool command_matches_rule(std::string_view command, std::string_view rule) noexcept;
 bool command_allowed_by_rule(std::string_view command, std::string_view rule) noexcept;
 

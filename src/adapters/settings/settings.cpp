@@ -1,4 +1,6 @@
 #include "settings/settings.h"
+#include "core/glob.h"
+#include "core/project_path.h"
 #include "core/text.h"
 #include "platform/paths.h"
 #include "platform/publication.h"
@@ -8,6 +10,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <set>
 #include <stdexcept>
@@ -32,22 +35,6 @@ std::string lower_ascii(std::string_view input) {
     return out;
 }
 
-bool valid_header_name(std::string_view name) noexcept {
-    if (name.empty() || name.size() > 128) return false;
-    for (const char ch : name) {
-        const bool ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
-                        (ch >= '0' && ch <= '9') || ch == '-' || ch == '_';
-        if (!ok) return false;
-    }
-    return true;
-}
-
-bool is_reserved_mcp_header(std::string_view lower_name) noexcept {
-    return lower_name == "host" || lower_name == "content-length" || lower_name == "content-type" ||
-           lower_name == "accept" || lower_name == "mcp-session-id" ||
-           lower_name == "transfer-encoding" || lower_name == "connection";
-}
-
 bool valid_env_name(std::string_view name) noexcept {
     if (name.empty() || name.size() > 128) return false;
     const auto is_alpha = [](char ch) { return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z'); };
@@ -58,18 +45,41 @@ bool valid_env_name(std::string_view name) noexcept {
     return true;
 }
 
-bool valid_identifier(std::string_view name) noexcept {
-    if (name.empty() || name.size() > 48) return false;
-    for (const char ch : name) {
-        const bool ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
-                        (ch >= '0' && ch <= '9') || ch == '_' || ch == '-';
-        if (!ok) return false;
-    }
-    return true;
+bool valid_hook_event(std::string_view event) noexcept {
+    // Supported lifecycle hook events including stop.
+    // 支持的生命周期钩子事件（包含 stop）。
+    return event == "pre_turn" || event == "post_turn" || event == "pre_tool" || event == "post_tool" ||
+           event == "stop";
 }
 
-bool valid_hook_event(std::string_view event) noexcept {
-    return event == "pre_turn" || event == "post_turn" || event == "pre_tool" || event == "post_tool";
+bool is_sensitive_glob_segment(std::string_view segment) noexcept {
+    return segment == "." || segment == ".." || segment == ".env" || segment.starts_with(".env.") ||
+           segment == ".git" || segment == ".mint";
+}
+
+void validate_edit_rule(const std::string& pattern, const std::string& perm_key) {
+    if (!is_edit_glob_pattern(pattern)) {
+        if (!project_path::valid_components(pattern) || pattern.find_first_of("\\\t") != pattern.npos)
+            throw std::runtime_error("Expected a workspace-relative file path or glob for permissions." + perm_key);
+        return;
+    }
+    // Reject empty, absolute, backslash, control-char, parent-segment, and explicit .env/.git/.mint globs.
+    // 拒绝空串、绝对路径、反斜杠、控制字符、父目录跳转及显式引用 .env/.git/.mint 的 glob 模式。
+    if (pattern.empty() || pattern.starts_with('/') || pattern.find('\\') != pattern.npos ||
+        pattern.find('\t') != pattern.npos || pattern.find("//") != pattern.npos ||
+        unsafe_display(pattern)) {
+        throw std::runtime_error("Invalid glob pattern for permissions." + perm_key);
+    }
+    std::size_t pos = 0;
+    while (pos <= pattern.size()) {
+        const auto sep = pattern.find_first_of("/{,}", pos);
+        const auto token = pattern.substr(pos, sep == pattern.npos ? pattern.size() - pos : sep - pos);
+        if (is_sensitive_glob_segment(token))
+            throw std::runtime_error("Disallowed path segment in glob pattern for permissions." + perm_key);
+        if (sep == pattern.npos) break;
+        pos = sep + 1;
+    }
+    static_cast<void>(compile_glob(pattern));
 }
 
 std::string require_line(const std::string& label, const Json& value, std::size_t max_bytes = 1024) {
@@ -116,22 +126,27 @@ void append_unique(std::vector<std::string>& target, const std::vector<std::stri
     }
 }
 
-std::optional<std::string> read_regular_file(const fs::path& path) {
-    auto read = platform::read_regular_file(path, max_settings_bytes);
+std::optional<std::string> read_regular_config_file(const fs::path& path, std::size_t max_bytes,
+                                                     std::string_view label) {
+    auto read = platform::read_regular_file(path, max_bytes);
     switch (read.status) {
     case platform::ReadFileStatus::Ok: return std::move(read.content);
     case platform::ReadFileStatus::NotFound: return std::nullopt;
     case platform::ReadFileStatus::NotRegular:
-        throw std::runtime_error("settings.json must be a regular file without symbolic links.");
+        throw std::runtime_error(std::string(label) + " must be a regular file without symbolic links.");
     case platform::ReadFileStatus::TooLarge:
-        throw std::runtime_error("settings.json exceeds 128 KiB or cannot be sized.");
+        throw std::runtime_error(std::string(label) + " exceeds maximum size or cannot be sized.");
     case platform::ReadFileStatus::Failed:
-        throw std::runtime_error("Cannot read settings.json.");
+        throw std::runtime_error("Cannot read " + std::string(label) + ".");
     }
-    throw std::runtime_error("Cannot read settings.json.");
+    throw std::runtime_error("Cannot read " + std::string(label) + ".");
 }
 
 } // namespace（匿名命名空间）
+
+bool is_edit_glob_pattern(std::string_view pattern) noexcept {
+    return pattern.find_first_of("*?[]{}") != pattern.npos;
+}
 
 Settings parse_settings(std::string_view text, bool allow_privileged) {
     if (text.size() > max_settings_bytes)
@@ -180,12 +195,7 @@ Settings parse_settings(std::string_view text, bool allow_privileged) {
                     else if (!rules.empty()) out.project_skipped_privileged = true;
                 } else if (perm_key == "allow_edits" || perm_key == "deny_edits") {
                     auto paths = require_string_array("permissions." + perm_key, perm_val, false);
-                    for (const auto& path : paths) {
-                        if (path.front() == '/' || path.front() == '.' || path.ends_with('/') ||
-                            path.find("/.") != path.npos || path.find("//") != path.npos ||
-                            path.find_first_of("\\*?") != path.npos)
-                            throw std::runtime_error("Expected an exact workspace-relative file path for permissions." + perm_key);
-                    }
+                    for (const auto& path : paths) validate_edit_rule(path, perm_key);
                     if (perm_key == "deny_edits") out.permissions.deny_edits = std::move(paths);
                     else if (allow_privileged) out.permissions.allow_edits = std::move(paths);
                     else if (!paths.empty()) out.project_skipped_privileged = true;
@@ -218,7 +228,7 @@ Settings parse_settings(std::string_view text, bool allow_privileged) {
                             const auto lower = lower_ascii(hname);
                             if (lower == "authorization")
                                 throw std::runtime_error("Use bearer_token_env instead of a literal Authorization header in settings.json.");
-                            if (is_reserved_mcp_header(lower))
+                            if (is_reserved_http_header(lower))
                                 throw std::runtime_error("Header overrides a reserved transport header in settings.json " + label + ".");
                             server.headers[hname] = require_line(label + "." + hname, hval, 1024);
                         }
@@ -229,10 +239,17 @@ Settings parse_settings(std::string_view text, bool allow_privileged) {
                         server.bearer_token_env = std::move(env_name);
                     } else if (field == "allowed_tools") {
                         server.allowed_tools = require_string_array(label, fval, true, 48);
-                        std::set<std::string> seen;
-                        for (const auto& tool : server.allowed_tools) {
-                            if (!valid_identifier(tool) || !seen.insert(tool).second)
-                                throw std::runtime_error("Invalid or duplicate tool in settings.json " + label + ".");
+                        // Allow wildcard "*" only as the sole entry in allowed_tools.
+                        // 仅当 "*" 作为 allowed_tools 唯一元素时允许通配注册。
+                        if (std::ranges::find(server.allowed_tools, "*") != server.allowed_tools.end()) {
+                            if (server.allowed_tools.size() != 1)
+                                throw std::runtime_error("Wildcard '*' in settings.json " + label + " must be the only element.");
+                        } else {
+                            std::set<std::string> seen;
+                            for (const auto& tool : server.allowed_tools) {
+                                if (!valid_identifier(tool) || !seen.insert(tool).second)
+                                    throw std::runtime_error("Invalid or duplicate tool in settings.json " + label + ".");
+                            }
                         }
                     } else if (field == "timeout_seconds") {
                         server.timeout_seconds = require_timeout(label, fval);
@@ -298,7 +315,7 @@ Settings load_settings(const fs::path& workspace_root, bool trust_project) {
     std::optional<fs::path> user_home;
     if (const auto home = platform::mint_home()) {
         user_home = *home;
-        if (const auto user_text = read_regular_file(*home / "settings.json")) {
+        if (const auto user_text = read_regular_config_file(*home / "settings.json", max_settings_bytes, "settings.json")) {
             auto user = parse_settings(*user_text, true);
             merged = std::move(user);
             merged.user_loaded = true;
@@ -321,7 +338,7 @@ Settings load_settings(const fs::path& workspace_root, bool trust_project) {
             const auto dot_canon = fs::weakly_canonical(dot_mint, eq_ec);
             if (!eq_ec && user_canon == dot_canon) return merged;
         }
-        if (const auto project_text = read_regular_file(dot_mint / "settings.json")) {
+        if (const auto project_text = read_regular_config_file(dot_mint / "settings.json", max_settings_bytes, "settings.json")) {
             // Skip privileged project entries unless the user explicitly trusts this workspace.
             // 未显式信任项目时跳过其中的特权配置项（外部服务、钩子与自动放行规则）。
             auto project = parse_settings(*project_text, trust_project);
@@ -359,6 +376,30 @@ Settings load_settings(const fs::path& workspace_root, bool trust_project) {
         }
     }
     return merged;
+}
+
+EditRuleMatcher compile_edit_rules_matcher(const std::vector<std::string>& patterns) {
+    struct Entry {
+        std::string raw;
+        bool is_glob = false;
+        CompiledGlob glob{};
+    };
+    auto compiled = std::make_shared<std::vector<Entry>>();
+    compiled->reserve(patterns.size());
+    for (const auto& pattern : patterns) {
+        const bool is_glob = is_edit_glob_pattern(pattern);
+        compiled->push_back({pattern, is_glob, is_glob ? compile_glob(pattern) : CompiledGlob{}});
+    }
+    return [compiled = std::move(compiled)](std::string_view path, bool exact_only) {
+        for (const auto& entry : *compiled) {
+            if (!entry.is_glob) {
+                if (entry.raw == path) return true;
+            } else if (!exact_only && entry.glob.matches(path)) {
+                return true;
+            }
+        }
+        return false;
+    };
 }
 
 bool command_matches_rule(std::string_view command, std::string_view rule) noexcept {

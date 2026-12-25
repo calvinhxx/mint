@@ -120,4 +120,42 @@ std::string base64_encode(std::string_view bytes) {
     return out;
 }
 
+bool valid_identifier(std::string_view name, std::size_t max_bytes) noexcept {
+    if (name.empty() || name.size() > max_bytes) return false;
+    for (const char ch : name) {
+        const bool ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                        (ch >= '0' && ch <= '9') || ch == '_' || ch == '-';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+bool valid_header_name(std::string_view name) noexcept {
+    if (name.empty() || name.size() > 128) return false;
+    for (const char ch : name) {
+        const bool ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                        (ch >= '0' && ch <= '9') || ch == '-' || ch == '_';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+bool is_reserved_http_header(std::string_view lower_name) noexcept {
+    return lower_name == "host" || lower_name == "content-length" || lower_name == "content-type" ||
+           lower_name == "accept" || lower_name == "mcp-session-id" ||
+           lower_name == "transfer-encoding" || lower_name == "connection";
+}
+
+std::size_t json_escaped_size(std::string_view text) noexcept {
+    std::size_t size = text.size();
+    for (const char c : text) {
+        if (c == '"' || c == '\\' || c == '\n' || c == '\t' || c == '\r' || c == '\b' || c == '\f') {
+            ++size;
+        } else if (static_cast<unsigned char>(c) < 32) {
+            size += 5;
+        }
+    }
+    return size;
+}
+
 } // namespace mint（命名空间结束）

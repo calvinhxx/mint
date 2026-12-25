@@ -48,23 +48,16 @@ bool Channel::handle_message(const Json& msg, std::chrono::milliseconds timeout,
 Json Channel::request(std::string_view method, const Json& params,
                       std::chrono::milliseconds timeout, const std::function<bool()>& cancelled) {
     if (closed_) throw std::runtime_error("LSP server connection is closed.");
-    // Unsolicited notifications share the original deadline.
-    // 服务端主动通知与当前请求共享同一截止时间。
     const auto deadline = StdioProcess::Clock::now() + timeout;
-    const auto remaining = [&] {
-        const auto left = std::chrono::ceil<Timeout>(deadline - StdioProcess::Clock::now());
-        if (left <= Timeout::zero()) throw StdioTimeout("Timed out waiting for LSP response.");
-        return left;
-    };
     const auto id = next_id++;
     const Json message{{"jsonrpc", "2.0"}, {"id", id}, {"method", method}, {"params", params}};
     transport.write_frame(message.dump(), timeout, cancelled);
     for (std::size_t skipped = 0; skipped <= max_skipped_messages; ++skipped) {
-        const auto raw = transport.read_frame(remaining(), max_rpc_body_bytes, cancelled);
+        const auto raw = transport.read_frame(transport.remaining(deadline), max_rpc_body_bytes, cancelled);
         const auto msg = Json::parse(raw, nullptr, false);
         if (msg.is_discarded() || !msg.is_object())
             throw std::runtime_error("LSP server returned invalid JSON-RPC data.");
-        if (handle_message(msg, remaining(), cancelled)) continue;
+        if (handle_message(msg, transport.remaining(deadline), cancelled)) continue;
         if (!msg.contains("id") || msg["id"].is_null()) continue;
         if (!msg["id"].is_number_integer() && !msg["id"].is_number_unsigned()) continue;
         if (msg["id"].get<std::int64_t>() != id) continue;

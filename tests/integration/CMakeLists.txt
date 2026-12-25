@@ -45,6 +45,7 @@ mint_integration(models doctor discovery registry LABEL cli)
 mint_integration(session sessions)
 mint_integration(providers provider_cli provider_budget compatible chat_completions
     anthropic_cli anthropic_mixed parallel_mixed gemini_cli)
+mint_integration(servers mcp_http_cli LABEL mcp TIMEOUT 40)
 if(MINT_HAS_SHELL)
     mint_integration(workspace shell_cli verification_cli task_execution review_cli spill_jobs_cli hooks_cli TIMEOUT 40)
     mint_integration(servers mcp_cli LABEL mcp TIMEOUT 40)

@@ -11,7 +11,6 @@ import sys
 from support.cli import responses_env, run_cli
 from support.loopback import run_scripted
 from support.responses import MESSAGE, call, check_replay, completed
-from support.terminal import read_until, send_line, terminal, terminal_process
 
 
 LSP_SERVER_SCRIPT = r"""
@@ -19,7 +18,7 @@ import json
 import os
 import sys
 import time
-from urllib.parse import unquote, urlparse
+from urllib.parse import unquote
 
 def read_msg():
     headers = {}
@@ -50,6 +49,12 @@ while True:
     msg_id = msg.get("id")
     if method == "initialize":
         root_uri = msg["params"]["rootUri"]
+        assert root_uri.startswith("file:///") and unquote(root_uri).endswith("/中文 项目"), root_uri
+        if os.name == "nt":
+            # Some servers encode the drive separator and lowercase the drive on responses.
+            # 部分服务会在响应中编码盘符分隔符，并将盘符改为小写。
+            assert root_uri[9] == ":", root_uri
+            root_uri = root_uri[:8] + root_uri[8].lower() + "%3A" + root_uri[10:]
         use_pull = "--pull-diag" in sys.argv[1:]
         caps = {"diagnosticProvider": True} if use_pull else {}
         send_msg({"jsonrpc": "2.0", "id": msg_id, "result": {"capabilities": caps}})
@@ -132,14 +137,45 @@ while True:
 """
 
 
-def test_lsp_cli(mint, root, server):
+def test_lsp_cli(mint, home, server):
+    root = home / "中文 项目"
+    root.mkdir()
     (root / "sample.cpp").write_text("struct Widget {\n  void render();\n  int slow;\n};\n", encoding="utf-8")
-    script = root / "lsp_server.py"
+    script = root / "LSP server.py"
     script.write_text(LSP_SERVER_SCRIPT, encoding="utf-8")
     lsp_cmd = f"{shlex.quote(sys.executable)} {shlex.quote(str(script))}"
 
-    env = responses_env(root, server, PATH=os.environ.get("PATH", os.defpath))
+    env = responses_env(home, server, PATH=os.environ.get("PATH", os.defpath))
     run = partial(run_cli, mint, root, server, env=env, timeout=20)
+
+    def edit(command, prompt, path, preview, *actions):
+        replies = [completed(action) for action in actions] + [completed(MESSAGE)]
+        if os.name == "nt":
+            # A pipe cannot grant interactive approval. Authorize only this one edit through user settings.
+            # 管道不能授予交互式批准，仅在用户设置中允许本次指定的编辑。
+            state = home / "state"
+            state.mkdir(exist_ok=True)
+            (state / "settings.json").write_text(json.dumps({"permissions": {"allow_edits": [path]}}),
+                                                  encoding="utf-8")
+            result = run("--edit", "--permission-mode", "rules", "--lsp-server", command, prompt,
+                         replies=replies, extra_env={"MINT_HOME": str(state)})
+            assert result.returncode == 0 and result.stdout == "found it\n", result
+        else:
+            from support.terminal import read_until, send_line, terminal, terminal_process
+
+            server.calls, server.replies = [], replies
+            with terminal() as (master, slave), terminal_process([mint, "--edit", "--lsp-server", command],
+                                                                 root, env, slave) as proc:
+                read_until(master)
+                send_line(master, prompt)
+                prompt_out = read_until(master, "[y/N")
+                assert preview in prompt_out, prompt_out
+                send_line(master, "y")
+                done_out = read_until(master)
+                assert "found it" in done_out, done_out
+                send_line(master, "/exit")
+                assert proc.wait(timeout=5) == 0
+        assert preview in (root / path).read_text(encoding="utf-8")
 
     calls = [
         call("s1", "lsp_document_symbols", path="sample.cpp"),
@@ -179,16 +215,7 @@ def test_lsp_cli(mint, root, server):
     # After an edit, neither the previous cached error nor a late report for that revision may survive.
     # 文件修改后，旧版本的缓存错误和延迟送达的旧版本诊断都应舍弃。
     update = call("upgrade", "edit_file", path="versions.cpp", old_text="int old;", new_text="int fresh;")
-    server.calls, server.replies = [], [completed(initial[0]), completed(update), completed(MESSAGE)]
-    with terminal() as (master, slave), terminal_process([mint, "--edit", "--lsp-server", versioned],
-                                                         root, env, slave) as proc:
-        read_until(master)
-        send_line(master, "fix the error")
-        read_until(master, "[y/N")
-        send_line(master, "y")
-        assert "found it" in read_until(master)
-        send_line(master, "/exit")
-        assert proc.wait(timeout=5) == 0
+    edit(versioned, "fix the error", "versions.cpp", "int fresh;", initial[0], update)
     changed, = [item["output"] for item in server.calls[2][2]["input"]
                 if item.get("type") == "function_call_output" and item["call_id"] == "upgrade"]
     assert "diagnostics pending" in changed and "version one" not in changed and "stale push" not in changed, changed
@@ -211,7 +238,7 @@ def test_lsp_cli(mint, root, server):
 
     # Multi-LSP extension routing configured in .mint/settings.json.
     # 通过 .mint/settings.json 验证多语言 LSP 按文件扩展名路由。
-    (root / "helper.py").write_text("def greet():\n    return 1\n", encoding="utf-8")
+    (root / "中文 helper.py").write_text("def greet():\n    return 1\n", encoding="utf-8")
     py_script = root / "py_lsp_server.py"
     py_script.write_text(
         LSP_SERVER_SCRIPT.replace("hover-ok leaked={leaked} changes={did_change_count}", "py-hover-ok"),
@@ -226,7 +253,7 @@ def test_lsp_cli(mint, root, server):
     }), encoding="utf-8")
     r_calls = [
         call("rc", "lsp_hover", path="sample.cpp", line=1, column=8),
-        call("rp", "lsp_hover", path="helper.py", line=1, column=5),
+        call("rp", "lsp_hover", path="中文 helper.py", line=1, column=5),
         call("rs", "lsp_workspace_symbols", query="Widget"),
     ]
     routed = run("--trust-project", "route lsp", replies=[completed(*r_calls), completed(MESSAGE)])
@@ -240,18 +267,7 @@ def test_lsp_cli(mint, root, server):
     # Auto-sync diagnostics appended after edit_file via didOpen/didChange + didSave.
     # edit_file 成功后自动同步 didOpen/didChange 与 didSave 并附加 [LSP diagnostics]。
     edit_call = call("ed1", "edit_file", path="sample.cpp", old_text="int slow;", new_text="int fast;")
-    server.calls, server.replies = [], [completed(edit_call), completed(MESSAGE)]
-    with terminal() as (master, slave):
-        with terminal_process([mint, "--edit", "--lsp-server", lsp_cmd], str(root), env, slave) as proc:
-            read_until(master)
-            send_line(master, "rename slow")
-            prompt_out = read_until(master, "[y/N")
-            assert "int fast;" in prompt_out, prompt_out
-            send_line(master, "y")
-            done_out = read_until(master)
-            assert "found it" in done_out, done_out
-            send_line(master, "/exit")
-            assert proc.wait(timeout=5) == 0
+    edit(lsp_cmd, "rename slow", "sample.cpp", "int fast;", edit_call)
     e_out = check_replay(server.calls[0][2]["input"], server.calls[1][2]["input"], [edit_call])
     assert "[LSP diagnostics]" in e_out["ed1"] and "after save check" in e_out["ed1"], e_out
 
@@ -271,18 +287,7 @@ def test_lsp_cli(mint, root, server):
     assert "1:28 [warning] pulled diag" in u_out["ud"], u_out["ud"]
 
     u_edit = call("ed2", "edit_file", path="unicode.cpp", old_text="target = 1;", new_text="target = 2;")
-    server.calls, server.replies = [], [completed(u_edit), completed(MESSAGE)]
-    with terminal() as (master, slave):
-        with terminal_process([mint, "--edit", "--lsp-server", pull_cmd], str(root), env, slave) as proc:
-            read_until(master)
-            send_line(master, "update target")
-            prompt_out = read_until(master, "[y/N")
-            assert "target = 2;" in prompt_out, prompt_out
-            send_line(master, "y")
-            done_out = read_until(master)
-            assert "found it" in done_out, done_out
-            send_line(master, "/exit")
-            assert proc.wait(timeout=5) == 0
+    edit(pull_cmd, "update target", "unicode.cpp", "target = 2;", u_edit)
     ue_out = check_replay(server.calls[0][2]["input"], server.calls[1][2]["input"], [u_edit])
     assert "[LSP diagnostics]" in ue_out["ed2"] and "1:28 [warning] pulled diag" in ue_out["ed2"], ue_out
 

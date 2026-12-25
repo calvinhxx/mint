@@ -141,13 +141,17 @@ int main() {
         "permissions": {"allow_commands": ["git status"], "deny_commands": ["rm -rf"]},
         "mcp_servers": {"docs": {"command": ["python3", "srv.py"], "allowed_tools": ["lookup"], "timeout_seconds": 10}},
         "lsp_servers": {"cpp": {"command": ["clangd"], "extensions": [".CPP", ".h"]}},
-        "hooks": {"post_tool": "echo ok"}
+        "hooks": {"post_tool": "echo ok", "stop": "echo stop"}
     })", true);
     check(parsed.skills == std::vector<std::string>({"review"}), "bad skills");
     check(parsed.mcp_servers.size() == 1 && parsed.mcp_servers[0].name == "docs" &&
           parsed.mcp_servers[0].timeout_seconds == 10, "bad mcp server");
     check(parsed.lsp_servers.size() == 1 && parsed.lsp_servers[0].extensions[0] == ".cpp", "bad lsp ext");
     check(parsed.hooks.at("post_tool") == "echo ok", "bad hook");
+    check(parsed.hooks.at("stop") == "echo stop", "bad stop hook");
+    mint::test::expect_error([] {
+        static_cast<void>(parse_settings(R"({"hooks":{"unknown_event":"echo nope"}})", true));
+    });
 
     const auto untrusted = parse_settings(R"({
         "skills": ["proj"],
@@ -193,7 +197,15 @@ int main() {
     const auto files = parse_settings(R"({"permissions":{"allow_edits":["src/main.cpp"],"deny_edits":["a.cpp"]}})", false);
     check(files.project_skipped_privileged && files.permissions.allow_edits.empty() &&
           files.permissions.deny_edits == std::vector<std::string>{"a.cpp"}, "untrusted file approval");
-    for (const auto* name : {"../main.cpp", ".hidden", "src/./main.cpp", "src/*", "src//x", "/tmp/main"}) {
+    const auto config_files = parse_settings(
+        R"({"permissions":{"allow_edits":[".gitignore","src/*","docs/**/*.md","src/*.{h,cpp}","lib/foo?.c"],"deny_edits":[".github/workflows/ci.yml","**/*.secret"]}})", true);
+    check(config_files.permissions.allow_edits ==
+              std::vector<std::string>{".gitignore", "src/*", "docs/**/*.md", "src/*.{h,cpp}", "lib/foo?.c"} &&
+          config_files.permissions.deny_edits ==
+              std::vector<std::string>{".github/workflows/ci.yml", "**/*.secret"});
+    for (const auto* name : {"../main.cpp", ".hidden", "src/./main.cpp", "src//x", "/tmp/main",
+                             ".gitignore/child", ".github/.env", ".github/../file", ".mint/settings.json",
+                             "src\\*.cpp", "/**.cpp", "src/../**/*.cpp", "{.env,src}/*.h", ".git/*", ".env.*"}) {
         mint::test::expect_error([&] {
             static_cast<void>(parse_settings(std::string(R"({"permissions":{"allow_edits":[")") + name + R"("]}})"));
         });
@@ -251,6 +263,14 @@ int main() {
     })", false);
     check(untrusted_auth.project_skipped_privileged && untrusted_auth.mcp_servers.empty(),
           "Untrusted authed MCP server leaked");
+    const auto wildcard_mcp = parse_settings(R"({
+        "mcp_servers": {
+            "alltools": {"url": "https://example.com/mcp", "allowed_tools": ["*"]}
+        }
+    })", true);
+    check(wildcard_mcp.mcp_servers.size() == 1 &&
+          wildcard_mcp.mcp_servers[0].allowed_tools == std::vector<std::string>{"*"},
+          "Wildcard allowed_tools failed");
     for (const auto* bad_mcp : {
              R"({"mcp_servers":{"a":{"url":"https://e/mcp","headers":{"Authorization":"Bearer x"},"allowed_tools":["t"]}}})",
              R"({"mcp_servers":{"a":{"url":"https://e/mcp","headers":{"Content-Type":"text/plain"},"allowed_tools":["t"]}}})",
@@ -258,6 +278,7 @@ int main() {
              R"({"mcp_servers":{"a":{"url":"https://e/mcp","bearer_token_env":"1BAD","allowed_tools":["t"]}}})",
              R"({"mcp_servers":{"a":{"command":["x"],"headers":{"X-A":"1"},"allowed_tools":["t"]}}})",
              R"({"mcp_servers":{"a":{"command":["x"],"bearer_token_env":"TOKEN","allowed_tools":["t"]}}})",
+             R"({"mcp_servers":{"a":{"url":"https://e/mcp","allowed_tools":["*","lookup"]}}})",
          }) {
         mint::test::expect_error([&] { static_cast<void>(parse_settings(bad_mcp, true)); });
     }
