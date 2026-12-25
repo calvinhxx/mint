@@ -29,7 +29,7 @@ PTY = {"edit_cli", "checkpoint_cli", "checkpoint_resume", "checkpoint_crash", "u
        "selective_undo", "cross_checkpoint_undo", "hunk_undo", "scoped_edit", "interactive", "editor", "web_permissions",
        "web_search_permissions",
        "instructions", "summary_controls", "context_compact", "session_lifecycle",
-       "model", "picker", "reasoning", "trace", "anthropic_stream", "chat_stream", "gemini_stream", "run_budget"}
+       "model", "picker", "reasoning", "trace", "anthropic_stream", "chat_stream", "gemini_stream", "markdown_stream", "run_budget"}
 
 
 def expected(profile, platform):
@@ -42,7 +42,7 @@ def expected(profile, platform):
                 "shell_cli", "verification_cli", "task_execution", "review_cli", "spill_jobs_cli", "hooks_cli"})
     if profile != "core":
         names.update(CLI)
-        names.update({"windows_console"} if platform == "win32" else PTY)
+        names.update({"windows_console", "windows_turn_input"} if platform == "win32" else PTY)
         if platform == "darwin":
             names.add("system_curl")
     return names

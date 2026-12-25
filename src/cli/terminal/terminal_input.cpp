@@ -29,6 +29,16 @@ TerminalInput::Probe TerminalInput::probe(Mode* original) {
     return probe_native(screen, original);
 }
 
+std::string_view TerminalInput::screen_issue() {
+    if (!console::is_terminal(stdin) || !console::is_terminal(stdout) || !console::is_terminal(stderr))
+        return "requires terminal stdin, stdout and stderr";
+    if (!console::can_queue_input()) return "requires interactive line input";
+    if (!console::supports_color(stderr)) return "color or VT output is disabled";
+    const auto screen = size();
+    if (!screen.usable() || screen.rows < 14) return "need 42x14";
+    return {};
+}
+
 std::string TerminalInput::diagnostics() {
     const auto result = probe();
     std::string text = "Terminal  ";
@@ -40,7 +50,11 @@ std::string TerminalInput::diagnostics() {
     if (result.screen.columns) text += dimensions(result.screen) + ", ";
     if (result.detail.empty()) text += "need " + dimensions(minimum);
     else text += result.detail;
-    return text + ")";
+    const auto issue = screen_issue();
+    text += ")\nFull screen  ";
+    text += issue.empty() ? "available (--tui)" : "unavailable (" + std::string(issue) + ")";
+    text += console::can_queue_input() ? "\nTurn controls  available" : "\nTurn controls  unavailable";
+    return text;
 }
 
 TerminalInput::Event TerminalInput::text_event(std::string text, Key kind) {
@@ -54,6 +68,7 @@ TerminalInput::Event TerminalInput::control(int code) {
     case 3: return {Key::Interrupt};
     case 4: return {Key::Eof};
     case 5: return {Key::End};
+    case 7: return {Key::ExternalEditor};
     case 8: case 127: return {Key::Backspace};
     case 9: return {Key::Tab};
     case 10: case 13: return {Key::Enter};

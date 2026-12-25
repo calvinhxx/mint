@@ -23,14 +23,37 @@ public:
     static bool cancelled() noexcept;
 
 private:
+#ifdef _WIN32
+    bool registered_ = false;
+#else
     void (*previous_)(int);
+#endif
 };
 
 void initialize();
+// Scope terminal output changes to the interactive CLI, including exceptions and early exits.
+// 将终端输出模式的变更限制在交互式 CLI 内，异常和提前退出时也会还原。
+class TerminalOutput {
+public:
+    TerminalOutput();
+    ~TerminalOutput();
+    TerminalOutput(const TerminalOutput&) = delete;
+    TerminalOutput& operator=(const TerminalOutput&) = delete;
+
+private:
+#ifdef _WIN32
+    struct SavedMode {
+        void* handle{};
+        unsigned long flags{};
+    };
+    SavedMode modes_[2]{};
+#endif
+};
+
 bool is_terminal(FILE* stream = stdin);
 void enable_approvals();
 bool read_secret(std::string_view prompt, const std::function<void(std::string_view)>& consume);
-enum class Approval { Edit, Command, Job, Undo, Web, Search };
+enum class Approval { Edit, Command, Job, Undo, Web, Search, LocalCommand };
 struct ApprovalDecision {
     enum class Choice { Deny, AllowOnce, AllowFile, AllowTurn, AllowSession };
     Choice choice = Choice::Deny;
@@ -86,12 +109,17 @@ public:
     bool active() const noexcept { return active_; }
     void frame(std::string_view title, std::string_view status);
     void activity(std::string_view text);
+    void refresh_input(std::size_t queued, bool paused, bool steering);
     bool page(std::string_view title, std::string_view text, bool diff = false) const;
 
 private:
+    void draw_activity();
     bool active_ = false;
     std::size_t rows_ = 0;
     std::string status_;
+    std::string activity_;
+    std::string input_;
+    std::string controls_;
 };
 
 } // namespace mint（命名空间结束）

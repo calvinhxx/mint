@@ -246,7 +246,7 @@ TerminalInput::Probe TerminalInput::probe_native(Size screen, Mode* original) {
     return {Input::Interactive, screen, "POSIX, bracketed paste requested"};
 }
 
-TerminalInput::TerminalInput() {
+TerminalInput::TerminalInput(Pending pending) {
     auto mode = std::make_unique<Mode>();
     const auto status = probe(mode.get());
     if (status.input != Input::Interactive) return;
@@ -256,8 +256,12 @@ TerminalInput::TerminalInput() {
     raw.c_iflag &= ~static_cast<tcflag_t>(IXON | IXOFF | ICRNL | INLCR | IGNCR | ISTRIP);
     raw.c_cc[VMIN] = 1;
     raw.c_cc[VTIME] = 0;
-    while (tcflush(STDIN_FILENO, TCIFLUSH) < 0) {
-        if (errno != EINTR) return;
+    // Preserve typing during startup only. A picker or later prompt must not inherit queued input.
+    // 仅首次提示符保留启动期间的输入，选择器和后续提示符不能接收排队的按键。
+    if (pending == Pending::Discard) {
+        while (tcflush(STDIN_FILENO, TCIFLUSH) < 0) {
+            if (errno != EINTR) return;
+        }
     }
     // Install signal handlers before entering raw mode so early signals restore the terminal.
     // 在进入原始模式前先安装信号处理器，确保任意时刻收到信号都能恢复终端。

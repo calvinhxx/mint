@@ -18,11 +18,15 @@ std::string format_usd(std::uint64_t nanos) {
 }
 
 std::string format_cost(const BudgetSnapshot& usage) {
-    if (!usage.unconfirmed) return "Est. " + format_usd(usage.nano_usd);
+    const auto tag = [&](std::uint64_t amount) {
+        if (usage.unpriced) return amount ? format_usd(amount) + " (incl. unpriced)" : std::string("unpriced");
+        return format_usd(amount);
+    };
+    if (!usage.unconfirmed) return usage.unpriced && !usage.nano_usd ? std::string("unpriced") : "Est. " + tag(usage.nano_usd);
     std::string text;
     if (usage.has_confirmed_usage())
-        text = "Confirmed est. " + format_usd(usage.nano_usd - usage.reserved.nano_usd) + "  ";
-    return text + "Reserved " + format_usd(usage.reserved.nano_usd);
+        text = "Confirmed est. " + tag(usage.nano_usd - usage.reserved.nano_usd) + "  ";
+    return text + "Reserved " + tag(usage.reserved.nano_usd);
 }
 
 namespace {
@@ -68,7 +72,7 @@ std::string format_usage(const TurnUsage& usage, std::size_t max_steps) {
     const auto summary = usage.budget.summary_snapshot();
     const bool breakdown = children || summary.requests;
     auto last_usage = (breakdown ? "Total" : usage.model) + "  " +
-                      format_counts(usage.budget.snapshot(), limits, max_steps) + "\n";
+                      format_counts(usage.budget.snapshot(), limits, usage.step_limit.value_or(max_steps)) + "\n";
     if (breakdown)
         last_usage += "  Main " + usage.model + "  " + format_counts(usage.budget.role_snapshot(false), limits) + "\n";
     if (children) {

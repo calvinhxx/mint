@@ -49,7 +49,8 @@ mint_add_library(mint_cli
     terminal/terminal_input.cpp
 )
 if(WIN32)
-    target_sources(mint_cli PRIVATE terminal/console_windows.cpp terminal/terminal_windows.cpp)
+    target_sources(mint_cli PRIVATE terminal/console_windows.cpp terminal/terminal_windows.cpp
+                                    terminal/turn_input_windows.cpp)
 else()
     target_sources(mint_cli PRIVATE terminal/console_posix.cpp terminal/terminal_posix.cpp)
 endif()

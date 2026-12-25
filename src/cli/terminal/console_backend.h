@@ -6,21 +6,24 @@
 
 namespace mint::console::detail {
 
-inline const char* web_prompt(Approval kind) {
-    return kind == Approval::Search ? "Search the web? [y/a/N] " : "Fetch these links? [y/a/N] ";
-}
-ApprovalDecision web_decision(std::string_view reply);
+std::string_view approval_heading(Approval kind);
+std::string_view approval_prompt(Approval kind);
+ApprovalDecision approval_decision(Approval kind, std::string_view reply);
 
-// Serialize stderr writes across the spinner thread and main thread.
-// 串行化后台指示器线程与主线程对 stderr 的写入。
+// Serialize complete terminal frames across the spinner thread and main thread.
+// 串行化后台指示器线程与主线程的完整终端画面。
 std::mutex& stderr_mutex() noexcept;
 
-// Redirected streams and POSIX terminals use the same UTF-8 byte path.
-// 重定向流和 POSIX 终端共用 UTF-8 字节读写逻辑。
-std::string format_output(std::string_view text, bool crlf);
-const char* sgr_code(Style style) noexcept;
-void print_bytes_unlocked(FILE* stream, std::string_view text);
-void print_bytes(FILE* stream, std::string_view text);
+// Only the renderer may emit control sequences. User and model text must pass through render first.
+// 只有渲染层可以输出控制序列，用户和模型文本必须先经过 render 处理。
+std::string render(FILE* stream, std::string_view text, Style style = Style::Plain, bool diff = false);
+bool write_terminal_unlocked(FILE* stream, std::string_view bytes);
+bool write_frame(std::string_view bytes);
+bool write_bytes(FILE* stream, std::string_view bytes);
 bool read_bytes(std::string& text, bool one_line);
+void reset_pending_line() noexcept;
+std::string pending_draft();
+void preview_input(std::string text);
+std::string_view tail(std::string_view text, std::size_t columns);
 
 } // namespace mint::console::detail（命名空间结束）

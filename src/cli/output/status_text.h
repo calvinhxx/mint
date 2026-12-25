@@ -25,4 +25,10 @@ inline std::string_view summary_outcome(SummaryStatus status) {
     return "unknown";
 }
 
+// Hint for WSL users when a connection fails because Linux builds do not read Windows loopback proxies automatically.
+// Linux 版不会自动读取 Windows 本机回环代理，WSL 下连接失败时给出排查提示。
+inline constexpr std::string_view wsl_proxy_hint =
+    "In WSL, check HTTPS_PROXY and wslinfo --networking-mode. "
+    "Windows loopback proxies need mirrored networking with autoProxy=true (or HTTPS_PROXY).\n";
+
 } // namespace mint（命名空间结束）

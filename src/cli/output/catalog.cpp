@@ -54,7 +54,8 @@ ModelSections::ModelSections(const ModelCatalog& catalog) {
 }
 
 std::string ModelSections::summary(const ModelCatalog& catalog) const {
-    return catalog.provider + " · " + std::to_string(catalog.entries.size()) + " discovered · " +
+    return catalog.provider + " · " + std::to_string(catalog.entries.size()) +
+           (catalog.local_only ? " local suggestions · " : " discovered · ") +
            std::to_string(selectable.size()) + " selectable · " + std::to_string(missing.size()) +
            (missing.size() == 1 ? " missing rate · " : " missing rates · ") +
            std::to_string(incompatible.size()) + " incompatible\n";

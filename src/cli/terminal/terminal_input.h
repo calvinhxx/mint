@@ -21,14 +21,15 @@ public:
     enum class Key {
         Text, Paste, TooLong, Up, Down, Left, Right, Home, End, PageUp, PageDown,
         Tab, BackTab, Enter, Newline, Escape, Backspace, Delete, Clear, KillEnd, DeleteWord,
-        HistoryPrev, HistoryNext, HistorySearch, Eof, Interrupt, Cancel, Resize, Ignore
+        HistoryPrev, HistoryNext, HistorySearch, ExternalEditor, Eof, Interrupt, Cancel, Resize, Ignore
     };
     struct Event {
         Key key;
         std::string text{};
     };
 
-    TerminalInput();
+    enum class Pending { Discard, KeepFirstPrompt };
+    explicit TerminalInput(Pending pending = Pending::Discard);
     ~TerminalInput();
     TerminalInput(const TerminalInput&) = delete;
     TerminalInput& operator=(const TerminalInput&) = delete;
@@ -36,6 +37,7 @@ public:
     // Read-only probe. Only constructing an input session changes terminal settings.
     // 只读探测，只有创建输入会话时才会修改终端设置。
     static std::string diagnostics();
+    static std::string_view screen_issue();
     bool active() const { return mode_ != nullptr; }
     static Size size();
     Event read();

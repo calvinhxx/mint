@@ -1,8 +1,6 @@
 #include "terminal_input.h"
-#include "cli/console.h"
+#include "console_backend.h"
 
-#include <algorithm>
-#include <limits>
 #include <utility>
 #include <windows.h>
 
@@ -34,7 +32,7 @@ TerminalInput::Probe TerminalInput::probe_native(Size screen, Mode* original) {
     return {Input::Interactive, screen, "Windows console"};
 }
 
-TerminalInput::TerminalInput() {
+TerminalInput::TerminalInput(Pending) {
     auto mode = std::make_unique<Mode>();
     const auto status = probe(mode.get());
     if (status.input != Input::Interactive) return;
@@ -59,32 +57,7 @@ TerminalInput::~TerminalInput() {
 }
 
 void TerminalInput::write(std::string_view bytes) {
-    if (!mode_ || bytes.empty()) return;
-    if (bytes.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
-        failed_ = true;
-        return;
-    }
-    const auto length = static_cast<int>(bytes.size());
-    std::wstring wide(bytes.size(), L'\0');
-    const int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, bytes.data(), length, wide.data(), length);
-    if (!n) {
-        failed_ = true;
-        return;
-    }
-    // Chunk console writes to stay within legacy Windows conhost buffer limits.
-    // 分块写入控制台，避免超过旧版 Windows conhost 的单次缓冲限制。
-    constexpr DWORD max_chunk = 8192;
-    DWORD offset = 0;
-    const auto total = static_cast<DWORD>(n);
-    while (offset < total) {
-        const DWORD chunk = std::min(max_chunk, total - offset);
-        DWORD written = 0;
-        if (!WriteConsoleW(mode_->output, wide.data() + offset, chunk, &written, nullptr) || written != chunk) {
-            failed_ = true;
-            return;
-        }
-        offset += written;
-    }
+    if (mode_ && !bytes.empty() && !console::detail::write_frame(bytes)) failed_ = true;
 }
 
 std::optional<TerminalInput::Event> TerminalInput::read_event() {
@@ -96,6 +69,7 @@ std::optional<TerminalInput::Event> TerminalInput::read_event() {
         return Event{Key::Cancel};
     if (record.EventType != KEY_EVENT || !record.Event.KeyEvent.bKeyDown) return std::nullopt;
     const auto& key = record.Event.KeyEvent;
+    const auto high = std::exchange(mode_->surrogate, wchar_t{});
     switch (key.wVirtualKeyCode) {
     case VK_DELETE: return Event{Key::Delete};
     case VK_ESCAPE: return Event{Key::Escape};
@@ -120,10 +94,16 @@ std::optional<TerminalInput::Event> TerminalInput::read_event() {
         mode_->surrogate = value;
         return std::nullopt;
     }
-    const auto high = std::exchange(mode_->surrogate, wchar_t{});
     if (IS_LOW_SURROGATE(value) && !high) return std::nullopt;
     const wchar_t pair[] = {high, value, 0};
-    return text_event(console::argument(IS_LOW_SURROGATE(value) ? pair : pair + 1));
+    const auto glyph = console::argument(IS_LOW_SURROGATE(value) ? pair : pair + 1);
+    if (key.wRepeatCount <= 1) return text_event(glyph);
+    // Hosts may coalesce repeated printable keys. Never multiply navigation or submit actions.
+    // 控制台可能合并重复字符，只展开文本，不重复导航和提交操作。
+    std::string text;
+    text.reserve(glyph.size() * key.wRepeatCount);
+    for (WORD i = 0; i < key.wRepeatCount; ++i) text += glyph;
+    return text_event(std::move(text));
 }
 
 } // namespace mint（命名空间结束）

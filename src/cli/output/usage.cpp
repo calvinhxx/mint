@@ -16,22 +16,28 @@ std::string usd(std::uint64_t amount) {
     return text;
 }
 
+std::string cost_or_unpriced(std::uint64_t amount, bool unpriced) {
+    if (unpriced) return amount ? usd(amount) + " (incl. unpriced)" : std::string("unpriced");
+    return usd(amount);
+}
+
 } // namespace（匿名命名空间）
 
 std::string format_run_usage(const RunUsage& run) {
     const auto& total = run.budget;
     auto text = "Run  " + std::to_string(total.requests) + (total.requests == 1 ? " request" : " requests");
     text += total.unconfirmed ? "  Total incl. reservations " : "  Est. ";
-    text += usd(total.nano_usd);
+    text += cost_or_unpriced(total.nano_usd, total.unpriced);
     if (total.unconfirmed) {
         text += "\n  ";
         if (total.has_confirmed_usage())
-            text += "Confirmed est. " + usd(total.nano_usd - total.reserved.nano_usd) + "  ";
-        text += "Reserved " + usd(total.reserved.nano_usd) + "  (" +
+            text += "Confirmed est. " + cost_or_unpriced(total.nano_usd - total.reserved.nano_usd, total.unpriced) + "  ";
+        text += "Reserved " + cost_or_unpriced(total.reserved.nano_usd, total.unpriced) + "  (" +
                 std::to_string(total.unconfirmed) + " unconfirmed)";
     }
     if (const auto remaining = run.remaining_nano_usd()) {
         text += "\n  Remaining " + usd(*remaining) + " of " + usd(*run.limit_nano_usd) + " (MINT_RUN_USD)";
+        if (total.unpriced) text += "  [incl. unpriced]";
         if (total.nano_usd > *run.limit_nano_usd) text += "  [over limit]";
     } else {
         text += "  No run limit";
@@ -41,10 +47,10 @@ std::string format_run_usage(const RunUsage& run) {
         text += "\n  Summaries (included)  Requests " + std::to_string(summaries.requests);
         if (!summaries.unconfirmed || summaries.has_confirmed_usage()) {
             text += summaries.unconfirmed ? "  Confirmed est. " : "  Est. ";
-            text += usd(summaries.nano_usd - summaries.reserved.nano_usd);
+            text += cost_or_unpriced(summaries.nano_usd - summaries.reserved.nano_usd, summaries.unpriced);
         }
         if (summaries.unconfirmed)
-            text += "  Reserved " + usd(summaries.reserved.nano_usd) +
+            text += "  Reserved " + cost_or_unpriced(summaries.reserved.nano_usd, summaries.unpriced) +
                     "  (" + std::to_string(summaries.unconfirmed) + " unconfirmed)";
     }
     return text + "\n";

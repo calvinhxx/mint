@@ -80,6 +80,7 @@ std::string format_catalog(const ModelCatalog& catalog);
 std::string format_models(std::span<const ModelRouteInfo> routes);
 std::string format_context(const ContextReport& report);
 std::string format_markdown(const ConversationState& state, std::string_view model);
+std::string format_task_progress(const ConversationState& state);
 std::string format_trace(const TurnTrace& trace, bool summary_only = false);
 
 } // namespace mint（命名空间结束）

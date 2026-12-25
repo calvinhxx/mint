@@ -4,18 +4,36 @@
 #include "cli/console.h"
 #include "output/markdown.h"
 #include "output/spinner.h"
+#include "output/status_text.h"
 #include "runtime/event.h"
 #include "core/text.h"
 
-#include <stdexcept>
-
 #include <charconv>
+#include <map>
+#include <mutex>
+#include <optional>
+#include <stdexcept>
 #include <variant>
 
 namespace mint {
 using console::print;
 
 namespace {
+
+// Leave incomplete UTF-8 and CRLF sequences for the next delta before sanitizing terminal output.
+// 在清理终端输出前，将不完整的 UTF-8 字符和 CRLF 序列留到下一段增量。
+std::string_view printable_prefix(std::string_view bytes) {
+    if (bytes.empty()) return {};
+    if (bytes.ends_with('\r')) return bytes.substr(0, bytes.size() - 1);
+    auto last = bytes.size() - 1;
+    while (last && bytes.size() - last < 4 && (bytes[last] & 0xc0) == 0x80) --last;
+    const auto lead = static_cast<unsigned char>(bytes[last]);
+    if (lead >= 0xc2 && lead <= 0xf4) {
+        const auto length = lead < 0xe0 ? 2u : lead < 0xf0 ? 3u : 4u;
+        if (bytes.size() - last < length) return bytes.substr(0, last);
+    }
+    return bytes;
+}
 
 // Display only bounded numeric counts from CTest. The command exit status alone controls verification.
 // 仅展示 CTest 输出中范围受限的数字，验收结果仍由命令退出状态决定。
@@ -39,13 +57,102 @@ void print_test_counts(std::string_view output) {
     print(stderr, "  CTest reported  total=" + std::to_string(total) + "  failed=" + std::to_string(failed) + "\n");
 }
 
+// Store per-Display ToolAccess metadata without altering the public display.h header.
+// 按 Display 实例记录 ToolAccess 元数据，无需修改公开头文件 display.h。
+std::mutex& access_mutex() {
+    static std::mutex mutex;
+    return mutex;
+}
+
+std::map<const Display*, std::map<std::string, ToolAccess>>& access_registry() {
+    static std::map<const Display*, std::map<std::string, ToolAccess>> registry;
+    return registry;
+}
+
+void record_tool_access(const Display* owner, const std::string& name, ToolAccess access) {
+    const std::lock_guard lock(access_mutex());
+    access_registry()[owner][name] = access;
+}
+
+void clear_tool_access(const Display* owner) {
+    const std::lock_guard lock(access_mutex());
+    access_registry().erase(owner);
+}
+
+std::optional<ToolAccess> lookup_tool_access(const Display* owner, const std::string& name) {
+    const std::lock_guard lock(access_mutex());
+    const auto found = access_registry().find(owner);
+    if (found == access_registry().end()) return std::nullopt;
+    const auto entry = found->second.find(name);
+    if (entry == found->second.end()) return std::nullopt;
+    return entry->second;
+}
+
+std::string_view access_badge(std::optional<ToolAccess> access) noexcept {
+    if (!access) return "[R]";
+    switch (*access) {
+    case ToolAccess::ReadOnly: return "[R]";
+    case ToolAccess::Write: return "[W]";
+    case ToolAccess::Execute: return "[X]";
+    }
+    return "[R]";
+}
+
+// Build a single-line bounded argument preview for collapsible tool cards.
+// 为可折叠工具卡片生成单行受限长度的参数摘要。
+std::string format_tool_args_preview(const ToolArguments& args) {
+    if (args.empty()) return {};
+    std::string out;
+    for (const auto& [key, val] : args) {
+        if (!out.empty()) out += ", ";
+        out += truncate_utf8(clean_output(key), 32) + "=";
+        if (const auto* str = std::get_if<std::string>(&val)) {
+            auto text = clean_output(*str);
+            for (auto& ch : text) if (ch == '\n' || ch == '\r' || ch == '\t') ch = ' ';
+            out += truncate_utf8(text, 80, "…");
+        } else if (const auto* num = std::get_if<std::int64_t>(&val)) {
+            out += std::to_string(*num);
+        } else if (const auto* fp = std::get_if<double>(&val)) {
+            out += std::to_string(*fp);
+        } else if (const auto* flag = std::get_if<bool>(&val)) {
+            out += *flag ? "true" : "false";
+        } else if (std::holds_alternative<std::nullptr_t>(val)) {
+            out += "null";
+        } else if (std::holds_alternative<ToolBox<ToolArray>>(val)) {
+            out += "[...]";
+        } else if (std::holds_alternative<ToolBox<ToolObject>>(val)) {
+            out += "{...}";
+        } else {
+            out += "?";
+        }
+        if (out.size() >= 200) break;
+    }
+    return truncate_utf8(out, 200, "…");
+}
+
+// Summarize token counts, cache hit rate, and cost for the full-screen status line.
+// 为全屏状态栏生成简洁的 Token、缓存命中率与费用摘要。
+std::string format_budget_activity(std::string_view prefix, const BudgetSnapshot& budget) {
+    std::string summary(prefix);
+    if (!summary.empty()) summary += " · ";
+    summary += "in=" + std::to_string(budget.input);
+    if (budget.cache_complete && budget.input) {
+        const auto pct = (100 * budget.cached) / budget.input;
+        summary += " cache=" + std::to_string(pct) + "%";
+    }
+    summary += " out=" + std::to_string(budget.output) + " · " + format_cost(budget);
+    return summary;
+}
+
 } // namespace（匿名命名空间）
 
 Display::Display(const CliOptions& options)
     : screen_(options.tui), compact_(screen_.active()), editing_(options.editing), shell_(options.shell), delegation_(options.models.delegation),
       markdown_(std::make_unique<MarkdownWriter>()), spinner_(std::make_unique<WaitSpinner>()) {}
 
-Display::~Display() = default;
+Display::~Display() {
+    clear_tool_access(this);
+}
 
 std::string Display::mode() const {
     return shell_ ? (editing_ ? "edit+shell" : "shell") : (editing_ ? "edit" : "");
@@ -69,12 +176,12 @@ void Display::view(std::string_view argument) {
 void Display::reset_tools() {
     hidden_ = 0;
     tool_details_.clear();
+    clear_tool_access(this);
 }
 
 void Display::start_wait() {
     reset_tools();
-    if (screen_.active()) screen_.activity("Working · /steer · /pause · /cancel");
-    else spinner_->start();
+    if (screen_.active()) screen_.activity("Working · /steer · /queue · /pause · /cancel");
 }
 void Display::stop_wait() {
     spinner_->stop();
@@ -93,14 +200,22 @@ void Display::observe(const RuntimeEvent& event) {
         plan_changed_ = false;
         active_task_ = 0;
     } else if (const auto* request = std::get_if<InferenceStarted>(&data)) {
-        if (screen_.active() && !event.subagent_id)
-            screen_.activity("Model step " + std::to_string(request->step) + " · /steer · /pause · /cancel");
+        if (event.subagent_id) return;
+        // Animate only while waiting for the model. Leave controls, tool approvals and pages undisturbed.
+        // 只在等待模型时显示动画，避免干扰控制命令、工具审批和分页。
+        if (screen_.active())
+            screen_.activity("Model step " + std::to_string(request->step) + " · /steer · /queue · /pause · /cancel");
+        else spinner_->start();
+    } else if (std::holds_alternative<InferenceFinished>(data)) {
+        if (!event.subagent_id) spinner_->stop();
     } else if (const auto* retry = std::get_if<InferenceRetry>(&data)) {
         spinner_->stop();
         close_thinking();
         print(stderr, "  Retry " + std::to_string(retry->next_attempt) +
                       (retry->status ? "  HTTP " + std::to_string(retry->status) : "  connection error") +
                       "  waiting " + std::to_string(retry->delay_ms) + " ms\n");
+    } else if (const auto* tool = std::get_if<ToolStarted>(&data)) {
+        if (!event.subagent_id) record_tool_access(this, tool->name, tool->access);
     } else if (const auto* plan = std::get_if<PlanUpdated>(&data)) {
         plan_changed_ = true;
         active_task_ = plan->active_step;
@@ -123,6 +238,12 @@ void Display::observe(const RuntimeEvent& event) {
         close_thinking();
         print(stderr, "  [subagent " + std::to_string(event.subagent_id) + "] requests=" +
                       std::to_string(child->requests) + " tools=" + std::to_string(child->calls) + "\n");
+    } else if (const auto* budget = std::get_if<BudgetUpdated>(&data)) {
+        if (!event.subagent_id && screen_.active())
+            screen_.activity(format_budget_activity({}, budget->budget));
+    } else if (const auto* finished = std::get_if<TurnFinished>(&data)) {
+        if (!event.subagent_id && screen_.active())
+            screen_.activity(format_budget_activity("Done", finished->budget));
     }
 }
 
@@ -139,13 +260,12 @@ void Display::thinking_delta(std::string_view text) {
 // A streamed message may become progress text if the same reply also calls tools.
 // 同一条回复如果还请求了工具调用，已显示的增量文字就属于进度说明。
 void Display::delta(std::string_view text) {
+    if (text.empty()) return;
     spinner_->stop();
     close_thinking();
+    if (screen_.active() && preview_.empty()) screen_.activity("Streaming · /steer · /queue · /cancel");
     preview_.append(text);
-    // Hold a trailing CR in case the next delta starts with LF.
-    // 暂存末尾的回车符，下一段可能以换行符开头。
-    auto pending = std::string_view(preview_).substr(printed_);
-    if (pending.ends_with('\r')) pending.remove_suffix(1);
+    const auto pending = printable_prefix(std::string_view(preview_).substr(printed_));
     markdown_->write(stdout, pending);
     printed_ += pending.size();
 }
@@ -190,8 +310,10 @@ void Display::finish_plan(const TaskPlan& plan, bool success) const {
 }
 
 bool Display::needs_review(const ToolCall& call) const {
-    return (editing_ && (call.name == "edit_file" || call.name == "create_file")) ||
-           (shell_ && call.name == "run_command");
+    if (const auto access = lookup_tool_access(this, call.name)) {
+        return *access == ToolAccess::Write || *access == ToolAccess::Execute;
+    }
+    return false;
 }
 
 void Display::trace_tool(std::size_t step, const ToolCall& call) const {
@@ -223,13 +345,23 @@ AgentEvents Display::events() & {
         spinner_->stop();
         close_thinking();
         if (tool_details_.size() < 32 * 1024) {
-            std::string line = "  [" + std::to_string(step) + "] " + truncate_utf8(clean_output(call.name), 96);
-            if (auto path = call.arguments.find("path"); path != call.arguments.end())
-                if (const auto* value = std::get_if<std::string>(&path->second))
-                    line += " " + truncate_utf8(clean_output(*value), 160);
-            line += result.failed ? " · failed" : result.reused ? " · reused" : " · ok";
-            if (result.duration) line += " · " + std::to_string(result.duration->count() / 1000) + " ms";
-            tool_details_ += line + "\n";
+            const auto badge = access_badge(lookup_tool_access(this, call.name));
+            const auto status = result.failed ? "failed" : result.reused ? "reused" : "ok";
+            std::string card = "┌─ [" + std::to_string(step) + "] " + std::string(badge) + " " +
+                               truncate_utf8(clean_output(call.name), 96) + " · " + status;
+            if (result.duration) card += " · " + std::to_string(result.duration->count() / 1000) + " ms";
+            card += "\n";
+            const auto args_preview = format_tool_args_preview(call.arguments);
+            if (!args_preview.empty())
+                card += "│  [args] " + args_preview + "\n";
+            if (!result.output.empty()) {
+                auto out_preview = clean_output(result.output);
+                for (auto& ch : out_preview) if (ch == '\n' || ch == '\r' || ch == '\t') ch = ' ';
+                out_preview = truncate_utf8(out_preview, 240, "…");
+                card += "│  [output] " + out_preview + "\n";
+            }
+            card += "└─\n";
+            tool_details_ += card;
         }
         if (compact_ && !result.failed && !needs_review(call)) {
             ++hidden_;
@@ -245,7 +377,7 @@ AgentEvents Display::events() & {
             // 仅显示本地生成的状态行。程序输出不可信。
             print(stderr, "  " + result.output.substr(0, result.output.find('\n')) + "\n");
             if (call.id.empty()) print_test_counts(result.output);
-        } else if (editing_ && (call.name == "edit_file" || call.name == "create_file")) {
+        } else if (needs_review(call)) {
             print(stderr, result.failed ? "  Not applied. " + result.output + "\n" : "  " + result.output + "\n");
         } else {
             print(stderr, result.failed ? "  failed\n" : result.reused ? "  reused\n" : "  ok\n");

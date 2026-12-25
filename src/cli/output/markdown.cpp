@@ -2,31 +2,97 @@
 #include "cli/console.h"
 
 #include <algorithm>
-#include <array>
+#include <cctype>
+#include <utility>
 
 namespace mint {
 namespace {
 
-bool is_fence_line(std::string_view line) noexcept {
-    std::size_t indent = 0;
-    while (indent < line.size() && indent < 3 && line[indent] == ' ') ++indent;
-    const auto rest = line.substr(indent);
-    return rest.starts_with("```") || rest.starts_with("~~~");
+// Only ambiguous line starts need another character. Never wait for all of an indented line.
+// 只有尚未确定类型的行首才需等待后续字符，不必等到缩进的整行结束。
+bool incomplete_prefix(std::string_view text) {
+    if (text.size() > 6) return false;
+    if (text.empty() || text == ">") return true;
+    if (text.front() == '#') return text.find_first_not_of('#') == text.npos;
+    const auto indent = text.find_first_not_of(' ');
+    if (indent == text.npos) return text.size() <= 3;
+    const auto rest = text.substr(indent);
+    return indent <= 3 && rest.size() < 3 && (rest.front() == '~' || rest.front() == '`') &&
+           rest.find_first_not_of(rest.front()) == rest.npos;
 }
 
-bool is_heading_line(std::string_view line) noexcept {
-    std::size_t hashes = 0;
-    while (hashes < line.size() && hashes < 6 && line[hashes] == '#') ++hashes;
-    return hashes > 0 && hashes < line.size() && line[hashes] == ' ';
+char fence_marker(std::string_view text) {
+    const auto indent = text.find_first_not_of(' ');
+    if (indent > 3) return 0;
+    const auto rest = text.substr(indent);
+    return rest.starts_with("```") || rest.starts_with("~~~") ? rest.front() : 0;
 }
 
-bool is_blockquote_line(std::string_view line) noexcept {
-    return line.starts_with("> ") || line == ">";
+bool heading(std::string_view text) {
+    const auto hashes = text.find_first_not_of('#');
+    return hashes > 0 && hashes <= 6 && text[hashes] == ' ';
 }
 
-// Color common tokens without consuming any Markdown or changing the copied code.
-// 仅给常见标记着色，完整保留 Markdown 和复制出来的代码。
-void code_line(FILE* stream, std::string_view line) {
+std::string fence_language(std::string_view text) {
+    const auto indent = text.find_first_not_of(' ');
+    if (indent == text.npos || indent > 3) return {};
+    auto rest = text.substr(indent);
+    const char marker = rest.front();
+    const auto after_marker = rest.find_first_not_of(marker);
+    if (after_marker == rest.npos) return {};
+    rest = rest.substr(after_marker);
+    const auto lang_start = rest.find_first_not_of(" \t");
+    if (lang_start == rest.npos) return {};
+    rest = rest.substr(lang_start);
+    const auto lang_end = rest.find_first_of(" \t{,;:");
+    std::string lang(rest.substr(0, lang_end));
+    std::transform(lang.begin(), lang.end(), lang.begin(),
+                   [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+    return lang;
+}
+
+bool is_hash_comment_language(std::string_view lang) noexcept {
+    static constexpr std::string_view langs[] = {
+        "python", "py", "sh", "bash", "zsh", "shell", "yaml", "yml", "toml", "cmake",
+        "ruby", "rb", "perl", "pl", "r", "makefile", "make", "dockerfile", "ini", "conf",
+        "ps1", "powershell"
+    };
+    return std::ranges::find(langs, lang) != std::end(langs);
+}
+
+bool is_non_hash_comment_language(std::string_view lang) noexcept {
+    static constexpr std::string_view langs[] = {
+        "c", "cpp", "c++", "cc", "cxx", "h", "hpp", "rust", "rs", "js", "javascript",
+        "ts", "typescript", "jsx", "tsx", "java", "go", "cs", "csharp", "swift", "kotlin",
+        "kt", "zig", "json", "sql", "css", "html", "xml"
+    };
+    return std::ranges::find(langs, lang) != std::end(langs);
+}
+
+// Skip C preprocessor directives and Rust attributes when a code fence has no known language tag.
+// 当代码块未指定已知语言标签时，跳过 C 预处理指令和 Rust 属性，不将其误判为注释。
+bool is_directive_or_attribute(std::string_view rest) noexcept {
+    if (rest.starts_with("#[") || rest.starts_with("#![")) return true;
+    static constexpr std::string_view directives[] = {
+        "#include", "#define", "#ifdef", "#ifndef", "#if", "#elif", "#else", "#endif", "#pragma", "#error"
+    };
+    const auto ident = [](char ch) {
+        return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_';
+    };
+    for (const auto directive : directives) {
+        if (rest.starts_with(directive) &&
+            (rest.size() == directive.size() || !ident(rest[directive.size()]))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+} // namespace（匿名命名空间）
+
+// Retain quote and escape state across deltas. Only a possible split keyword or slash needs buffering.
+// 在增量片段间保留引号与转义状态，仅需暂存可能被拆开的关键字或斜杠。
+void MarkdownWriter::code(FILE* stream, std::string_view text, bool end) {
     using console::Style;
     static constexpr std::string_view keywords[] = {
         "auto", "bool", "break", "case", "catch", "class", "const", "constexpr", "continue", "def", "else",
@@ -37,115 +103,141 @@ void code_line(FILE* stream, std::string_view line) {
     const auto word = [](char c) {
         return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
     };
-    std::size_t plain = 0, spans = 0;
-    for (std::size_t i = 0; i < line.size() && spans < 128;) {
+    std::size_t plain = 0;
+    for (std::size_t i = 0; i < text.size() && spans_ < 128;) {
         const auto begin = i;
-        const char c = line[i++];
+        const char c = text[i++];
         auto style = Style::Plain;
-        if ((c == '/' && i < line.size() && line[i] == '/') || c == '#') {
-            i = line.size();
-            style = Style::Dim;
-        } else if (c == '"' || c == '\'') {
-            while (i < line.size()) {
-                const auto next = line[i++];
-                if (next == c) break;
-                if (next == '\\' && i < line.size()) ++i;
+        if (quote_ || c == '"' || c == '\'') {
+            if (!quote_) quote_ = c;
+            else --i;
+            while (i < text.size()) {
+                const auto next = text[i++];
+                if (escaped_) escaped_ = false;
+                else if (next == '\\') escaped_ = true;
+                else if (next == quote_) {
+                    quote_ = 0;
+                    break;
+                }
             }
             style = Style::Green;
+        } else if (c == '/' && !end && i == text.size()) {
+            pending_ = "/";
+            text.remove_suffix(1);
+            break;
+        } else if (c == '#' && hash_comments_ && !fence_lang_known_ && !end && text.size() - begin < 8) {
+            // Buffer short '#' prefixes across deltas so split directives like "#include" stay unstyled.
+            // 暂存跨增量片段的短 '#' 前缀，避免拆分后的 "#include" 等指令被误着色为注释。
+            pending_ = text.substr(begin);
+            text.remove_suffix(text.size() - begin);
+            break;
+        } else if ((c == '/' && i < text.size() && text[i] == '/') ||
+                   (c == '#' && hash_comments_ &&
+                    (fence_lang_known_ || !is_directive_or_attribute(text.substr(begin))))) {
+            i = text.size();
+            line_ = Line::Dim;
+            style = Style::Dim;
         } else if (word(c)) {
-            while (i < line.size() && word(line[i])) ++i;
+            while (i < text.size() && word(text[i])) ++i;
+            const auto token = text.substr(begin, i - begin);
             if (c >= '0' && c <= '9') style = Style::Yellow;
-            else if (std::ranges::find(keywords, line.substr(begin, i - begin)) != std::end(keywords))
-                style = Style::BoldCyan;
+            else if (!end && i == text.size() &&
+                     std::ranges::any_of(keywords, [&](auto key) { return key.starts_with(token); })) {
+                pending_ = token;
+                text.remove_suffix(token.size());
+                break;
+            } else if (std::ranges::find(keywords, token) != std::end(keywords)) style = Style::BoldCyan;
         }
         if (style == Style::Plain) continue;
-        if (begin > plain) console::print(stream, line.substr(plain, begin - plain));
-        console::print_styled(stream, style, line.substr(begin, i - begin));
+        if (begin > plain) console::print(stream, text.substr(plain, begin - plain));
+        console::print_styled(stream, style, text.substr(begin, i - begin));
         plain = i;
-        ++spans;
+        ++spans_;
     }
-    if (plain < line.size()) console::print(stream, line.substr(plain));
+    if (plain < text.size()) console::print(stream, text.substr(plain));
 }
 
-bool could_be_styled_prefix(std::string_view buf) noexcept {
-    if (buf.empty()) return true;
-    const char first = buf.front();
-    return first == '#' || first == '`' || first == '~' || first == '>' || first == ' ';
-}
-
-} // namespace（匿名命名空间）
-
-void MarkdownWriter::emit_line(FILE* stream, std::string_view line, bool newline) {
-    console::Style style = console::Style::Plain;
-    if (is_fence_line(line)) {
-        style = console::Style::Dim;
-        in_code_fence_ = !in_code_fence_;
-    } else if (in_code_fence_) {
-        code_line(stream, line);
-        if (newline) console::print(stream, "\n");
-        return;
-    } else if (is_heading_line(line)) {
-        style = console::Style::BoldCyan;
-    } else if (is_blockquote_line(line)) {
-        style = console::Style::Dim;
+void MarkdownWriter::emit(FILE* stream, std::string_view text, bool end) {
+    std::string joined;
+    if (!pending_.empty()) {
+        joined = std::exchange(pending_, {});
+        joined.append(text);
+        text = joined;
     }
-    if (!line.empty()) console::print_styled(stream, style, line);
-    if (newline) console::print(stream, "\n");
+    if (text.empty()) return;
+    if (line_ == Line::Start) {
+        if (!end && incomplete_prefix(text)) {
+            pending_ = text;
+            return;
+        }
+        const auto marker = fence_marker(text);
+        if (marker && (!fence_ || marker == fence_)) {
+            if (!fence_) {
+                fence_ = marker;
+                const auto lang = fence_language(text);
+                if (is_hash_comment_language(lang)) {
+                    fence_lang_known_ = true;
+                    hash_comments_ = true;
+                } else if (is_non_hash_comment_language(lang)) {
+                    fence_lang_known_ = true;
+                    hash_comments_ = false;
+                } else {
+                    fence_lang_known_ = false;
+                    hash_comments_ = true;
+                }
+            } else {
+                fence_ = 0;
+                fence_lang_known_ = false;
+                hash_comments_ = true;
+            }
+            line_ = Line::Dim;
+        } else if (fence_) line_ = Line::Code;
+        else if (heading(text)) line_ = Line::Heading;
+        else if (text.starts_with("> ") || text == ">") line_ = Line::Dim;
+        else line_ = Line::Plain;
+    }
+    if (line_ == Line::Code) code(stream, text, end);
+    else if (line_ == Line::Plain) console::print(stream, text);
+    else console::print_styled(stream, line_ == Line::Heading ? console::Style::BoldCyan : console::Style::Dim, text);
 }
 
 void MarkdownWriter::write(FILE* stream, std::string_view chunk) {
     if (!console::supports_color(stream)) {
+        console::print(stream, pending_);
+        pending_.clear();
         console::print(stream, chunk);
         return;
     }
-    std::size_t pos = 0;
-    while (pos < chunk.size()) {
-        const auto nl = chunk.find('\n', pos);
-        const auto part = chunk.substr(pos, nl == chunk.npos ? chunk.size() - pos : nl - pos);
-        if (nl != chunk.npos) {
-            if (line_decided_plain_) {
-                if (!part.empty()) console::print(stream, part);
-                console::print(stream, "\n");
-                line_decided_plain_ = false;
-            } else {
-                line_buf_.append(part);
-                emit_line(stream, line_buf_, true);
-                line_buf_.clear();
-            }
-            pos = nl + 1;
-            continue;
-        }
-        if (line_decided_plain_) {
-            console::print(stream, part);
-        } else {
-            line_buf_.append(part);
-            // Flush plain prose immediately once it cannot turn into a heading, fence, or quote.
-            // 一旦确认行首不可能是标题、代码围栏或引用，立即输出正文以保持流式体验。
-            if (!in_code_fence_ && !could_be_styled_prefix(line_buf_)) {
-                console::print(stream, line_buf_);
-                line_buf_.clear();
-                line_decided_plain_ = true;
-            }
-        }
-        break;
+    while (!chunk.empty()) {
+        const auto nl = chunk.find('\n');
+        auto line = chunk.substr(0, nl);
+        if (nl != chunk.npos && line.ends_with('\r')) line.remove_suffix(1);
+        emit(stream, line, nl != chunk.npos);
+        if (nl == chunk.npos) return;
+        console::print(stream, "\n");
+        end_line();
+        chunk.remove_prefix(nl + 1);
     }
+}
+
+void MarkdownWriter::end_line() {
+    line_ = Line::Start;
+    quote_ = 0;
+    escaped_ = false;
+    spans_ = 0;
+    pending_.clear();
 }
 
 void MarkdownWriter::flush(FILE* stream) {
-    if (line_buf_.empty()) {
-        line_decided_plain_ = false;
-        return;
-    }
-    if (!console::supports_color(stream)) console::print(stream, line_buf_);
-    else emit_line(stream, line_buf_, false);
-    line_buf_.clear();
-    line_decided_plain_ = false;
+    if (!pending_.empty()) emit(stream, {}, true);
+    end_line();
 }
 
 void MarkdownWriter::reset() {
-    in_code_fence_ = false;
-    line_decided_plain_ = false;
-    line_buf_.clear();
+    end_line();
+    fence_ = 0;
+    hash_comments_ = true;
+    fence_lang_known_ = false;
 }
 
 } // namespace mint（命名空间结束）

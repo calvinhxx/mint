@@ -15,11 +15,19 @@ public:
     void reset();
 
 private:
-    void emit_line(FILE* stream, std::string_view line, bool newline);
+    void emit(FILE* stream, std::string_view text, bool end);
+    void code(FILE* stream, std::string_view text, bool end);
+    void end_line();
 
-    bool in_code_fence_ = false;
-    bool line_decided_plain_ = false;
-    std::string line_buf_;
+    enum class Line { Start, Plain, Heading, Dim, Code };
+    Line line_ = Line::Start;
+    char fence_ = 0;
+    bool hash_comments_ = true;
+    bool fence_lang_known_ = false;
+    char quote_ = 0;
+    bool escaped_ = false;
+    std::size_t spans_ = 0;
+    std::string pending_;
 };
 
 } // namespace mint（命名空间结束）

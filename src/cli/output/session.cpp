@@ -2,7 +2,40 @@
 #include "cli/host.h"
 #include "session_api/session_repository.h"
 
+#include <algorithm>
+
 namespace mint {
+
+std::string format_task_progress(const ConversationState& state) {
+    std::string out;
+    if (!state.name.empty()) out += "Session  " + state.name + "  revision=" + std::to_string(state.revision) + "\n";
+    const auto& task = state.session.paused();
+    if (!task) return out + "No interrupted task.\n";
+    out += task->durable ? "Durable recovery point" : "Interrupted task";
+    if (task->plan_only) out += "  plan only";
+    if (task->verification) out += "  requires original verification command";
+    out += "\nTools succeeded=" + std::to_string(task->succeeded) + " failed=" + std::to_string(task->failed) +
+           " prior actions=" + std::to_string(task->actions.size()) + "\n";
+    if (!task->workers.empty()) out += "Workers  last recorded states\n";
+    for (const auto& worker : task->workers) {
+        out += "  " + worker.id + "  " + worker.status + "  attempts=" + std::to_string(worker.attempts) +
+               "  requests=" + std::to_string(worker.requests) + "  calls=" + std::to_string(worker.calls);
+        if (!worker.depends_on.empty()) {
+            out += "  depends_on=";
+            for (std::size_t i = 0; i < worker.depends_on.size(); ++i) {
+                if (i) out += ", ";
+                out += worker.depends_on[i];
+            }
+        }
+        out += '\n';
+    }
+    if (std::ranges::any_of(task->workers, [](const auto& w) { return w.status == "staged"; }))
+        out += "Private drafts are not saved. Inspect the files and checkpoints. "
+               "Resume with --edit --delegate-edit to request fresh drafts.\n";
+    else if (!task->workers.empty())
+        out += "Add --delegate to --continue to reuse worker reports or request new workers.\n";
+    return out;
+}
 
 std::string format_review_preview(const GitReviewSnapshot& review) {
     if (review.empty()) return "No changes to review.\n";
