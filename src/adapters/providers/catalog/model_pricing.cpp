@@ -4,14 +4,9 @@
 
 namespace mint {
 
-std::optional<Price> builtin_price(Api api, std::string_view model, std::string_view endpoint) {
+std::span<const ModelRate> builtin_rates(Api api, std::string_view endpoint) {
     // A known rate applies only to the exact protocol and endpoint. It says nothing about availability.
     // 已知费率仅适用于协议和端点完全匹配的情况，不代表该模型可用。
-    struct ModelRate {
-        std::string_view name;
-        Price price;
-        std::string_view alias{};
-    };
     static constexpr ModelRate responses[] = {
         // The rolling Chat alias has its own published rate, independent of the current snapshot.
         // 滚动更新的 Chat 别名有独立公布的费率，无需推断当前指向的快照。
@@ -33,11 +28,14 @@ std::optional<Price> builtin_price(Api api, std::string_view model, std::string_
         {"gemini-3.5-flash-lite", {300, 30, 2500}},
         {"gemini-3.1-pro-preview", {2000, 200, 12000, 0, 200000}},
     };
-    std::span<const ModelRate> rates;
-    if (api == Api::Responses && endpoint == openai_base) rates = responses;
-    if (api == Api::Messages && endpoint == anthropic_base) rates = messages;
-    if (api == Api::Gemini && endpoint == google_base) rates = gemini;
-    for (const auto& rate : rates)
+    if (api == Api::Responses && endpoint == openai_base) return responses;
+    if (api == Api::Messages && endpoint == anthropic_base) return messages;
+    if (api == Api::Gemini && endpoint == google_base) return gemini;
+    return {};
+}
+
+std::optional<Price> builtin_price(Api api, std::string_view model, std::string_view endpoint) {
+    for (const auto& rate : builtin_rates(api, endpoint))
         if (rate.name == model || (!rate.alias.empty() && rate.alias == model)) return rate.price;
     return std::nullopt;
 }

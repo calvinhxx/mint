@@ -6,6 +6,7 @@
 #include "catalog/model_capabilities.h"
 #include "catalog/model_discovery.h"
 #include "catalog/model_pricing.h"
+#include "catalog/models_dev.h"
 #include "catalog/reasoning_profile.h"
 #include "anthropic/anthropic.h"
 #include "common/api_auth.h"
@@ -13,10 +14,12 @@
 #include "google/gemini.h"
 #include "openai/openai.h"
 #include "openai_chat/chat_completions.h"
+#include "platform/keychain.h"
 #include "transport/http.h"
 
 #include <algorithm>
 #include <cstdlib>
+#include <set>
 #include <stdexcept>
 #include <utility>
 
@@ -32,8 +35,19 @@ bool is_loopback_endpoint(const std::string& base) noexcept {
     }
 }
 
+bool has_explicit_usd_limit(const UserConfig& defaults) noexcept {
+    const auto non_empty_env = [](const char* name) {
+        const auto* val = std::getenv(name);
+        return val && *val;
+    };
+    return non_empty_env("MINT_RUN_USD") || non_empty_env("MINT_TURN_USD") ||
+           (defaults.run_usd && !defaults.run_usd->empty()) ||
+           (defaults.turn_usd && !defaults.turn_usd->empty());
+}
+
 ModelProfile resolve_profile(const routes::Route& route, const ModelRegistry& registry,
-                             const ModelCatalog* catalog, std::uint64_t context_ceiling) {
+                             const ModelCatalog* catalog, std::uint64_t context_ceiling,
+                             bool allow_unpriced) {
     const auto& [vendor, base, key, price_var, rate, model] = route;
     if (vendor.api == Api::Gemini && !valid_gemini_id(model))
         throw std::runtime_error("Invalid Gemini model ID. Specify the model name without the models/ prefix.");
@@ -47,7 +61,7 @@ ModelProfile resolve_profile(const routes::Route& route, const ModelRegistry& re
     }
     // Keep account-specific limits on the route that supplied them. Never trust a list for prices.
     // 账号专属限制仅用于原路由，模型列表中的价格不参与计费。
-    if (catalog && catalog->provider == vendor.name && catalog->base_url == base &&
+    if (catalog && !catalog->local_only && catalog->provider == vendor.name && catalog->base_url == base &&
         key.variable == vendor.key_variable) {
         const auto found = std::ranges::find(catalog->entries, model, &CatalogEntry::id);
         if (found != catalog->entries.end()) entry.capabilities = found->capabilities;
@@ -63,10 +77,19 @@ ModelProfile resolve_profile(const routes::Route& route, const ModelRegistry& re
     if (const auto reason = entry.capabilities.incompatibility(); !reason.empty())
         throw std::runtime_error(std::string(reason));
     if (!entry.price) {
-        auto hint = std::string("Set ") + price_var + " for this model and API endpoint.";
-        if (registry.can_download() && *vendor.default_base && base == vendor.default_base)
-            hint += " Run mint --sync-models to check for new Models.dev rates.";
-        throw std::runtime_error(hint);
+        if (allow_unpriced) {
+            // Allow unpriced models under token limits when no explicit USD cap is configured.
+            // 未配置显式美元上限时，允许未知价格模型按 token 上限运行。
+            entry.price = Price::unknown_rate();
+            entry.price_origin = "unpriced (token limits only)";
+        } else {
+            auto hint = std::string("Set ") + price_var + " for this model and API endpoint";
+            if (registry.can_download() && *vendor.default_base && base == vendor.default_base)
+                hint += " (or run mint --sync-models, or set MINT_ALLOW_UNPRICED=1 to run with token limits only).";
+            else
+                hint += " (or set MINT_ALLOW_UNPRICED=1 to run with token limits only).";
+            throw std::runtime_error(hint);
+        }
     }
     // Apply the local ceiling after merging account, built-in and public limits for this route.
     // 合并此路由的账号、内置及公开限制后，再应用本地窗口上限。
@@ -79,18 +102,33 @@ ModelProfile resolve_profile(const routes::Route& route, const ModelRegistry& re
             reasoning_profile(vendor.api, model, caps)};
 }
 
-std::unique_ptr<Provider> build(const routes::Route& route, ModelProfile profile, std::size_t max_retries) {
+KeySource bind_key(KeySource key, const std::shared_ptr<SessionKeys>& keys) {
+    if (!key.official_provider.empty() && !key.keychain) key.session = keys;
+    return key;
+}
+
+std::unique_ptr<Provider> build(const routes::Route& route, ModelProfile profile, std::size_t max_retries,
+                                const std::shared_ptr<SessionKeys>& keys) {
     const auto api = route.provider.api;
-    if (api == Api::Gemini) return std::make_unique<Gemini>(std::move(profile), route.key, max_retries);
-    if (api == Api::Messages) return std::make_unique<AnthropicMessages>(std::move(profile), route.key, max_retries);
-    if (api == Api::ChatCompletions) return std::make_unique<OpenAIChat>(std::move(profile), route.key, max_retries);
-    return std::make_unique<OpenAIResponses>(std::move(profile), route.key, api, max_retries);
+    auto key = bind_key(route.key, keys);
+    if (api == Api::Gemini) return std::make_unique<Gemini>(std::move(profile), key, max_retries);
+    if (api == Api::Messages) return std::make_unique<AnthropicMessages>(std::move(profile), key, max_retries);
+    if (api == Api::ChatCompletions) return std::make_unique<OpenAIChat>(std::move(profile), key, max_retries);
+    return std::make_unique<OpenAIResponses>(std::move(profile), key, api, max_retries);
 }
 
 } // namespace（匿名命名空间）
 
 ModelCatalog discover_models(const ModelChoice& choice, const std::function<bool()>& cancelled) {
     return ModelRegistry{}.discover(choice, false, cancelled);
+}
+
+bool ModelRegistry::import_user_key(std::string_view name) {
+    const auto route = routes::primary_endpoint({std::string(name), {}}, defaults_);
+    const auto key = bind_key(route.key, session_keys_);
+    if (!key.can_import()) return false;
+    session_keys_->values.emplace(key.variable, platform::read_user_environment_key(key.variable));
+    return true;
 }
 
 std::vector<ProviderStatus> ModelRegistry::providers(const ModelChoice& active) const {
@@ -105,10 +143,10 @@ std::vector<ProviderStatus> ModelRegistry::providers(const ModelChoice& active) 
                       (*vendor.default_base ? "  (optional)" : "  (required)");
         try {
             const auto route = routes::primary_endpoint({vendor.name, {}}, defaults_);
+            const auto key = bind_key(route.key, session_keys_);
             state.custom_endpoint = route.base != vendor.default_base;
-            state.keychain_supported = keychain_supported() && !state.custom_endpoint &&
-                (route.base == openai_base || route.base == anthropic_base || route.base == google_base);
-            state.keychain = route.key.uses_keychain();
+            state.keychain_supported = keychain_supported() && !key.official_provider.empty();
+            state.keychain = key.uses_keychain();
             if (vendor.name == std::string_view("ollama") &&
                 !std::getenv("OLLAMA_MODEL") && !std::getenv("OLLAMA_BASE_URL") &&
                 defaults_.provider != "ollama") {
@@ -120,16 +158,48 @@ std::vector<ProviderStatus> ModelRegistry::providers(const ModelChoice& active) 
                 HttpClient::validate_base_url(route.base, anonymous);
                 // Listing providers must not trigger a system Keychain prompt.
                 // 列举服务商时不触发系统钥匙串提示。
-                if (!anonymous && !state.keychain) static_cast<void>(api_key(route.key));
+                if (!anonymous && !state.keychain) static_cast<void>(api_key(key));
                 if (state.keychain && !state.keychain_supported)
                     state.issue = "Keychain unavailable. Set " + route.key.variable + ".";
             }
+        } catch (const UserKeyAvailable& error) {
+            state.issue = error.what();
+            state.user_key_available = true;
         } catch (const std::runtime_error& error) {
             state.issue = error.what();
         }
         result.push_back(std::move(state));
     }
     return result;
+}
+
+ModelCatalog ModelRegistry::local_catalog(const ModelChoice& choice) const {
+    const auto endpoint = routes::primary_endpoint(choice, defaults_);
+    const auto& vendor = endpoint.provider;
+    const auto& base = endpoint.base;
+    const auto rates = builtin_rates(vendor.api, base);
+    // Public IDs and prices belong only to the exact official endpoint, never to a custom gateway.
+    // 公开模型名和费率仅属于对应的官方端点，不适用于自定义网关。
+    if (rates.empty()) return {};
+    ModelCatalog local{vendor.name, base, {}, "Local suggestions only. Account access unverified.",
+                       endpoint.price.has_value(), true};
+    std::set<std::string, std::less<>> seen;
+    const auto append = [&](std::string_view id) {
+        if (id.empty() || !seen.emplace(id).second) return;
+        CatalogEntry entry{std::string(id), model_capabilities(vendor.api, base, id),
+                           endpoint.price ? endpoint.price : builtin_price(vendor.api, id, base)};
+        enrich(vendor.name, base, entry);
+        if (entry.price && entry.capabilities.incompatibility().empty())
+            local.entries.push_back(std::move(entry));
+    };
+    append(vendor.default_model);
+    for (const auto& rate : rates) append(rate.name);
+    if (snapshot_) {
+        const auto it = snapshot_->providers.find(vendor.name);
+        if (it != snapshot_->providers.end())
+            for (const auto& [id, entry] : it->second) append(id);
+    }
+    return local;
 }
 
 ModelCatalog ModelRegistry::discover(const ModelChoice& choice, bool refresh, const std::function<bool()>& cancelled) {
@@ -141,7 +211,12 @@ ModelCatalog ModelRegistry::discover(const ModelChoice& choice, bool refresh, co
     const auto& rate = endpoint.price;
     const bool ollama_local = vendor.name == std::string_view("ollama") && !rate && is_loopback_endpoint(base);
     const bool anonymous = ollama_local || (rate && rate->free());
-    auto entries = fetch_models(vendor.api, base, endpoint.key, anonymous, cancelled);
+    std::vector<CatalogEntry> entries;
+    try {
+        entries = fetch_models(vendor.api, base, bind_key(endpoint.key, session_keys_), anonymous, cancelled);
+    } catch (const HttpConnectionError& error) {
+        throw CatalogConnectionError(error.what());
+    }
     const bool supported = *vendor.default_base && base == vendor.default_base;
     if (supported) update(refresh, cancelled);
     for (auto& entry : entries) {
@@ -176,12 +251,14 @@ ModelRouter ModelRegistry::configure(const ModelOptions& options, const ModelCat
     const auto max_retries = budget_env_count("MINT_MAX_RETRIES", defaults_.max_retries.value_or(2), 0, 5);
     const auto target = budget_env_count("MINT_CONTEXT_BYTES", 0, 4096, 16 * 1024 * 1024);
     const auto ceiling = budget_env_count("MINT_CONTEXT_TOKENS", 0, 1024, 1'000'000'000);
+    const auto* unpriced_env = std::getenv("MINT_ALLOW_UNPRICED");
+    const bool allow_unpriced = unpriced_env && std::string_view(unpriced_env) == "1" && !has_explicit_usd_limit(defaults_);
     const auto primary = routes::primary_route(options.primary, defaults_);
-    auto profile = resolve_profile(primary, *this, catalog, ceiling);
+    auto profile = resolve_profile(primary, *this, catalog, ceiling, allow_unpriced);
     limits.price = profile.price;
 
     const auto make_child = [&](const routes::Route& route) {
-        return build(route, resolve_profile(route, *this, catalog, ceiling), max_retries);
+        return build(route, resolve_profile(route, *this, catalog, ceiling, allow_unpriced), max_retries, session_keys_);
     };
     std::unique_ptr<Provider> child, second;
     if (options.delegation) {
@@ -190,7 +267,8 @@ ModelRouter ModelRegistry::configure(const ModelOptions& options, const ModelCat
         if (options.parallel_subagents)
             second = make_child(routes::child_route(options.children[1], defaults_, primary, &first));
     }
-    return ModelRouter(build(primary, std::move(profile), max_retries), std::move(child), limits, target, std::move(second));
+    return ModelRouter(build(primary, std::move(profile), max_retries, session_keys_), std::move(child), limits, target,
+                       std::move(second));
 }
 
 } // namespace mint（命名空间结束）

@@ -67,8 +67,9 @@ KeySource key_source(const ProviderDefaults& vendor, std::string_view base, cons
     // 包括子代理继承的路由，已保存的密钥只用于对应的官方服务端点。
     const auto& names = user.keychain_providers;
     const bool opted_in = std::ranges::find(names, vendor.name) != names.end();
-    return {vendor.key_variable, opted_in && base == vendor.default_base &&
-            (base == openai_base || base == anthropic_base || base == google_base)};
+    const bool official = base == vendor.default_base &&
+                          (base == openai_base || base == anthropic_base || base == google_base);
+    return {vendor.key_variable, opted_in && official, official ? vendor.name : ""};
 }
 
 } // namespace（匿名命名空间）

@@ -62,8 +62,14 @@ def test_compatible(mint, root, server):
     # Without usage, one token below two full reservations must prevent the second HTTP request.
     # 缺少用量时，两次完整预留所需的额度只差一个 token 也必须阻止第二次 HTTP 请求。
     missing = (200, dict(tool[1], usage=None))
+    def est_body(body):
+        import json
+        raw = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode()
+        asc = sum(1 for b in raw if b < 128)
+        return (asc + 2) // 3 + (len(raw) - asc) + 256
+    est_total = sum(est_body(body) for _, _, body in server.calls)
     blocked = run(missing, fail=True, MINT_COMPAT_API_KEY=gateway_key, **paid,
-                  MINT_TURN_INPUT_TOKENS=str(first_size + second_size + 2 * 256 - 1))
+                  MINT_TURN_INPUT_TOKENS=str(est_total - 1))
     assert "usage unconfirmed" in blocked.stderr and "input budget exceeded" in blocked.stderr
 
     flags = ("--provider", "openai", "--delegate", "--subagent-provider", "openai-compatible")

@@ -2,10 +2,12 @@
 #include "core/cancellation.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <condition_variable>
 #include <mutex>
 #include <stdexcept>
+#include <utility>
 
 namespace mint {
 namespace {
@@ -34,6 +36,15 @@ ContextReport collect_context(Provider& provider) noexcept {
     }
 }
 
+std::vector<std::unique_ptr<Provider>> pack_legacy_children(std::unique_ptr<Provider> child,
+                                                            std::unique_ptr<Provider> second) {
+    if (second && !child) throw std::invalid_argument("Missing first subagent provider.");
+    std::vector<std::unique_ptr<Provider>> list;
+    if (child) list.push_back(std::move(child));
+    if (second) list.push_back(std::move(second));
+    return list;
+}
+
 } // namespace（匿名命名空间）
 
 // Each group of contiguous launch IDs has its own first-reservation barrier.
@@ -47,21 +58,27 @@ struct ModelRouter::Admission {
 
     Admission(std::size_t first, std::size_t count) : first_id(first), expected(count) {}
 
+    void mark_arrived(std::size_t slot) {
+        arrived.at(slot) = true;
+        ready.notify_all();
+    }
+
+    bool all_ready(const std::function<bool(std::size_t)>& withdrawn,
+                   const std::function<bool()>& sibling_cancelled) const {
+        for (std::size_t i = 0; i < expected; ++i) {
+            if (arrived[i] || (withdrawn && withdrawn(i))) continue;
+            // Preserve the two-worker callback for existing embedded hosts.
+            // 保留现有嵌入宿主使用的双线程回调。
+            return expected == 2 && !withdrawn && sibling_cancelled && sibling_cancelled();
+        }
+        return true;
+    }
+
     void wait(std::size_t slot, const std::function<bool()>& cancelled,
               const std::function<bool(std::size_t)>& withdrawn, const std::function<bool()>& sibling_cancelled) {
         std::unique_lock lock(mutex);
-        arrived.at(slot) = true;
-        ready.notify_all();
-        const auto complete = [&] {
-            for (std::size_t i = 0; i < expected; ++i) {
-                if (arrived[i] || (withdrawn && withdrawn(i))) continue;
-                // Preserve the two-worker callback for existing embedded hosts.
-                // 保留现有嵌入宿主使用的双线程回调。
-                return expected == 2 && !withdrawn && sibling_cancelled && sibling_cancelled();
-            }
-            return true;
-        };
-        while (!complete()) {
+        mark_arrived(slot);
+        while (!all_ready(withdrawn, sibling_cancelled)) {
             check_cancelled(cancelled);
             ready.wait_for(lock, std::chrono::milliseconds(10));
         }
@@ -74,18 +91,30 @@ struct ModelRouter::Sync {
     std::shared_ptr<Admission> admission;
 };
 
-ModelRouter::ModelRouter(std::unique_ptr<Provider> primary, std::unique_ptr<Provider> child,
-                         BudgetLimits limits, std::size_t context_target, std::unique_ptr<Provider> second)
+ModelRouter::ModelRouter(std::unique_ptr<Provider> primary, std::vector<std::unique_ptr<Provider>> children,
+                         BudgetLimits limits, std::size_t context_target)
     : sync_(std::make_unique<Sync>()), primary_(std::move(primary)),
-      children_{Child{std::move(child)}, Child{std::move(second)}},
       limits_(limits), budget_(limits), context_target_(context_target) {
     if (!primary_) throw std::invalid_argument("Missing primary model provider.");
-    if (second_child() && !this->child()) throw std::invalid_argument("Missing first subagent provider.");
     if (!primary_->profile().price.valid()) throw std::invalid_argument("Invalid primary model price.");
-    for (const auto& child_slot : children_)
-        if (child_slot.profile() && !child_slot.profile()->price.valid())
-            throw std::invalid_argument("Invalid subagent model price.");
+    children_.reserve(children.size());
+    for (auto& provider : children) {
+        if (!provider) throw std::invalid_argument("Missing subagent provider.");
+        if (!provider->profile().price.valid()) throw std::invalid_argument("Invalid subagent model price.");
+        children_.push_back(Child{std::move(provider)});
+    }
+    // Pre-size worker slots and overflow clones so parallel turns never reallocate under lock.
+    // 预分配工作槽位和溢出克隆容器，确保并发轮次在持锁期间不触发重分配。
+    active_budgets_.resize(std::max(max_parallel_slots, children_.size()));
+    if (children_.size() < max_parallel_slots) {
+        extra_providers_.resize(max_parallel_slots - children_.size());
+    }
 }
+
+ModelRouter::ModelRouter(std::unique_ptr<Provider> primary, std::unique_ptr<Provider> child,
+                         BudgetLimits limits, std::size_t context_target, std::unique_ptr<Provider> second)
+    : ModelRouter(std::move(primary), pack_legacy_children(std::move(child), std::move(second)),
+                  limits, context_target) {}
 
 ModelRouter::~ModelRouter() = default;
 ModelRouter::ModelRouter(ModelRouter&&) noexcept = default;
@@ -100,10 +129,10 @@ std::size_t ModelRouter::byte_target(const ModelProfile& profile) const {
 }
 
 void ModelRouter::collect_children() {
-    for (auto& slot : active_budgets_) {
-        if (!slot.budget) continue;
-        budget_.include_child(*slot.budget, slot.second_bucket);
-        slot.budget.reset();
+    for (auto& entry : active_budgets_) {
+        if (!entry.budget) continue;
+        budget_.include_child(*entry.budget, entry.slot);
+        entry.budget.reset();
     }
     if (sync_) sync_->admission.reset();
 }
@@ -114,6 +143,7 @@ bool ModelRouter::same_routes(const ModelRouter& other) const {
         return same_endpoint(*a, *b);
     };
     if (!same(primary_, other.primary_)) return false;
+    if (children_.size() != other.children_.size()) return false;
     for (std::size_t i = 0; i < children_.size(); ++i)
         if (!same(children_[i].provider, other.children_[i].provider)) return false;
     return true;
@@ -140,8 +170,9 @@ void ModelRouter::preflight() const {
         try {
             children_[i].provider->preflight();
         } catch (const std::runtime_error& error) {
-            const auto label = i == 0 ? "Subagent configuration: " : "Subagent 2 configuration: ";
-            throw std::runtime_error(std::string(label) + error.what());
+            const auto label = i == 0 ? std::string("Subagent configuration: ")
+                                      : "Subagent " + std::to_string(i + 1) + " configuration: ";
+            throw std::runtime_error(label + error.what());
         }
     }
 }
@@ -187,6 +218,8 @@ ModelReply ModelRouter::operator()(const Turn& turn, std::optional<std::uint64_t
                 if (slot < children_.size()) {
                     provider = children_[slot].provider.get();
                 } else {
+                    // Fall back to modulo cloning when parallel slots exceed configured child providers.
+                    // 当并发槽位超过已配置的子代理服务商数量时，回退为取模克隆。
                     auto& extra = extra_providers_[slot - children_.size()];
                     if (!extra) extra = children_[slot % children_.size()].provider->clone();
                     if (!extra) throw std::runtime_error("Parallel subagent providers unavailable.");
@@ -200,7 +233,7 @@ ModelReply ModelRouter::operator()(const Turn& turn, std::optional<std::uint64_t
                                          withdrawn = turn.slot_cancelled, sibling = turn.sibling_cancelled] {
                         gate->wait(slot, stop, withdrawn, sibling);
                     };
-                    entry.second_bucket = (slot % 2 == 1);
+                    entry.slot = slot;
                     entry.budget.emplace(budget_.child_budget_share(group, slot, std::move(before_first)));
                 }
                 worker_budget = &*entry.budget;
@@ -211,12 +244,12 @@ ModelReply ModelRouter::operator()(const Turn& turn, std::optional<std::uint64_t
         auto* provider = children_[slot].provider.get();
         auto& entry = active_budgets_[slot];
         if (!entry.budget) {
-            entry.second_bucket = (slot == 1);
+            entry.slot = slot;
             entry.budget.emplace(budget_.child_budget_share(1, 0, {}));
         }
         return infer_once(*provider, *entry.budget, turn, byte_target(provider->profile()));
     }
-    auto* provider = turn.subagent ? children_[0].provider.get() : primary_.get();
+    auto* provider = turn.subagent ? (children_.empty() ? nullptr : children_[0].provider.get()) : primary_.get();
     if (!provider) throw std::runtime_error("Subagent model unavailable. Enable --delegate.");
     if (turn.subagent) return infer_once(*provider, budget_, turn, byte_target(provider->profile()));
     // Measure one settled parent call, never the total bill across tools, workers or summaries.
@@ -271,8 +304,8 @@ bool ModelRouter::has_followup_room() const {
     // Check the minimum framing and output without spending or draining pending worker charges.
     // 校验最小协议余量和输出额度，不产生预留或提前结转子代理账本。
     auto check = budget_;
-    for (const auto& slot : active_budgets_)
-        if (slot.budget) check.include_child(*slot.budget, slot.second_bucket);
+    for (const auto& entry : active_budgets_)
+        if (entry.budget) check.include_child(*entry.budget, entry.slot);
     check.select_price(primary().price, false);
     return check.input_room() > TurnBudget::request_framing;
 }

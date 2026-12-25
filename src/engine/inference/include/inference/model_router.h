@@ -3,7 +3,6 @@
 #include "inference/provider.h"
 #include "inference/usage.h"
 
-#include <array>
 #include <memory>
 #include <optional>
 #include <string>
@@ -16,6 +15,8 @@ public:
     static constexpr std::size_t max_parallel_slots = 8;
     ModelRouter(std::unique_ptr<Provider> primary, std::unique_ptr<Provider> child,
                 BudgetLimits limits, std::size_t context_target, std::unique_ptr<Provider> second = {});
+    ModelRouter(std::unique_ptr<Provider> primary, std::vector<std::unique_ptr<Provider>> children,
+                BudgetLimits limits, std::size_t context_target);
     ~ModelRouter();
     ModelRouter(ModelRouter&&) noexcept;
     ModelRouter& operator=(ModelRouter&&) noexcept;
@@ -34,8 +35,11 @@ public:
     // 复用主服务，不开启新一轮预算，也不覆盖主请求的上下文报告。
     ModelReply summarize(const Turn& request, TurnBudget& budget);
     const ModelProfile& primary() const { return primary_->profile(); }
-    const ModelProfile* child() const { return children_[0].profile(); }
-    const ModelProfile* second_child() const { return children_[1].profile(); }
+    const ModelProfile* child() const { return children_.empty() ? nullptr : children_[0].profile(); }
+    const ModelProfile* second_child() const { return children_.size() < 2 ? nullptr : children_[1].profile(); }
+    const ModelProfile* child(std::size_t index) const {
+        return index < children_.size() ? children_[index].profile() : nullptr;
+    }
     std::size_t context_target() const { return byte_target(primary()); }
     const BudgetLimits& limits() const { return limits_; }
     ContextPolicy window_policy() const { return context_policy(primary().window, limits_.per_request); }
@@ -49,7 +53,7 @@ private:
     };
     struct ActiveBudget {
         std::optional<TurnBudget> budget{};
-        bool second_bucket = false;
+        std::size_t slot = 0;
     };
     struct Admission;
     struct Sync;
@@ -58,9 +62,9 @@ private:
 
     std::unique_ptr<Sync> sync_;
     std::unique_ptr<Provider> primary_;
-    std::array<Child, 2> children_;
-    std::array<std::unique_ptr<Provider>, max_parallel_slots - 2> extra_providers_;
-    std::array<ActiveBudget, max_parallel_slots> active_budgets_;
+    std::vector<Child> children_;
+    std::vector<std::unique_ptr<Provider>> extra_providers_;
+    std::vector<ActiveBudget> active_budgets_;
     BudgetLimits limits_;
     TurnBudget budget_;
     std::size_t context_target_;

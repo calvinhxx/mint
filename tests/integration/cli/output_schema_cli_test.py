@@ -19,7 +19,7 @@ def parse_jsonl(stdout):
 
 
 def test_output_schema_cli(mint, root, server):
-    schema_path = root / "result.schema.json"
+    schema_path = root / "结果 schema.json"
     schema = {
         "type": "object",
         "required": ["ok", "count"],

@@ -135,7 +135,12 @@ def test_messages(mint, root, server):
     # Missing cache totals keep both the first hold and the full follow-up estimate.
     # 缓存总数缺失时，保留首个请求的预留，后续请求按全量估算。
     assert "usage unconfirmed" in log and "Measured input prefix" not in log, log
-    full = sum(int(headers["Content-Length"]) + 256 for headers in server.headers)
+    import json
+    def est_body(body):
+        raw = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode()
+        asc = sum(1 for b in raw if b < 128)
+        return (asc + 2) // 3 + (len(raw) - asc) + 256
+    full = est_body(initial) + est_body(next_call)
     log, _ = run((200, short), fail=True, MINT_TURN_INPUT_TOKENS=str(full - 1), **limits)
     assert "input budget" in log and "Requests 1/8" in log, log
 

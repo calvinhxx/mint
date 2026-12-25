@@ -465,6 +465,66 @@ void child_shares() {
         threw_invalid_slot = true;
     }
     check(threw_invalid_slot);
+
+    // Multi-slot child tallies (>2 slots) remain distinct and aggregate cleanly into parent totals.
+    // 超过 2 个槽位的子代理账本保持独立，并能正确汇总到主预算。
+    TurnBudget multi({.per_request = 100, .input = 1000, .output = 400, .nano_usd = 100000, .price = {1, 0, 2}});
+    std::vector<TurnBudget> workers;
+    for (std::size_t slot = 0; slot < 4; ++slot)
+        workers.push_back(multi.child_budget_share(4, slot));
+    for (std::size_t slot = 0; slot < 4; ++slot) {
+        auto& worker = workers[slot];
+        worker.select_price({1, 0, 2}, true);
+        check(worker.reserve(50) == 100);
+        worker.settle({40 + slot, 0, 10 + slot}, true);
+        multi.include_child(worker, slot);
+    }
+    check(multi.requests(true) == 4);
+    for (std::size_t slot = 0; slot < 4; ++slot) {
+        const auto snap = multi.child_snapshot(slot);
+        check(snap.requests == 1 && snap.input == 40 + slot && snap.output == 10 + slot);
+        check(snap.nano_usd == (40 + slot) + 2 * (10 + slot));
+    }
+    check(multi.child_snapshot(std::size_t{4}) == BudgetSnapshot{});
+    check(multi.snapshot().input == 166 && multi.snapshot().output == 46);
+}
+
+void unknown_price() {
+    // Unknown prices charge zero USD, mark unpriced flags, and still enforce token limits strictly.
+    // 未知价格费用记为零并标记 unpriced，同时仍严格执行 token 上限。
+    const auto unknown = mint::Price::unknown_rate();
+    check(unknown.valid() && unknown.unpriced() && !unknown.free());
+    TurnBudget budget({.per_request = 64, .input = 120, .output = 80, .nano_usd = 1, .price = unknown});
+    room(budget, 120);
+    check(budget.reserve(100) == 64);
+    check(budget.unpriced() && budget.snapshot().unpriced && budget.snapshot().nano_usd == 0);
+    check(budget.snapshot().reserved.nano_usd == 0 && budget.snapshot().reserved.input == 100);
+    budget.settle({90, 0, 40}, true);
+    check(budget.unpriced() && budget.snapshot().unpriced && budget.snapshot().nano_usd == 0);
+    check(budget.snapshot().input == 90 && budget.snapshot().output == 40);
+    room(budget, 30);
+    expect_error([&] { static_cast<void>(budget.reserve(31)); });
+    check(budget.reserve(30) == 40);
+    expect_error([&] { budget.settle({30, 0, 41}, true); });
+    check(budget.snapshot().overrun && budget.snapshot().unpriced && budget.snapshot().nano_usd == 0);
+
+    // Unpriced estimates are bounded only by token limits.
+    // 未知价格下的请求数估算仅受 token 上限约束。
+    check(BudgetSnapshot{}.estimate_requests(budget.limits(), 30, 20) == 4);
+
+    // Unpriced child propagates flag to parent without affecting priced parent charges.
+    // 未定价子代理会将 unpriced 标记传递至主预算，且不影响已定价主请求的计费。
+    TurnBudget parent({.per_request = 50, .input = 500, .output = 200, .nano_usd = 50000, .price = {10, 0, 20}});
+    parent.reserve(20);
+    parent.settle({20, 0, 10}, true);
+    check(!parent.unpriced() && parent.snapshot().nano_usd == 400);
+    auto child = parent.child_budget_share(3, 2);
+    child.select_price(unknown, true);
+    child.reserve(50);
+    child.settle({50, 0, 10}, true);
+    parent.include_child(child, std::size_t{2});
+    check(parent.unpriced() && parent.snapshot().unpriced && parent.child_snapshot(std::size_t{2}).unpriced);
+    check(!parent.role_snapshot(false).unpriced && parent.snapshot().nano_usd == 400);
 }
 } // namespace（匿名命名空间）
 
@@ -483,4 +543,5 @@ int main() {
     shared_limits();
     cache_writes_and_tiers();
     child_shares();
+    unknown_price();
 }

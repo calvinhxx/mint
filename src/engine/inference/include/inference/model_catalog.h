@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <functional>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -47,6 +48,13 @@ struct ModelCatalog {
     std::vector<CatalogEntry> entries;
     std::string metadata_status{};
     bool fixed_price = false;
+    bool local_only = false;
+};
+
+// A transport failure permits local suggestions. Authentication and malformed replies stay separate.
+// 传输失败时可以给出本地候选项，认证失败和格式异常仍需单独处理。
+struct CatalogConnectionError : std::runtime_error {
+    using std::runtime_error::runtime_error;
 };
 
 struct ModelDiagnostics {
@@ -66,6 +74,7 @@ struct ProviderStatus {
     std::string setup{};
     bool keychain = false;
     bool keychain_supported = false;
+    bool user_key_available = false;
 };
 
 class ModelRouter;
@@ -76,7 +85,9 @@ class ModelService {
 public:
     virtual ~ModelService() = default;
     virtual std::vector<ProviderStatus> providers(const ModelChoice&) const { return {}; }
+    virtual bool import_user_key(std::string_view) { return false; }
     virtual std::vector<std::string> favorite_models() const { return {}; }
+    virtual ModelCatalog local_catalog(const ModelChoice&) const { return {}; }
     virtual ModelCatalog discover(const ModelChoice& choice, bool refresh,
                                   const std::function<bool()>& cancelled) = 0;
     virtual ModelRouter configure(const ModelOptions& options, const ModelCatalog* catalog) const = 0;

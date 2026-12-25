@@ -1,5 +1,6 @@
 #include "providers/model_registry.h"
 #include "common/api.h"
+#include "common/api_auth.h"
 #include "core/cancellation.h"
 #include "model_capabilities.h"
 #include "models_dev.h"
@@ -22,7 +23,8 @@ void fill_limits(std::optional<std::uint64_t>& target, std::optional<std::uint64
 }
 } // namespace（匿名命名空间）
 
-ModelRegistry::ModelRegistry(UserConfig defaults) : defaults_(std::move(defaults)) {
+ModelRegistry::ModelRegistry(UserConfig defaults)
+    : defaults_(std::move(defaults)), session_keys_(std::make_shared<SessionKeys>()) {
     const auto setting = platform::environment_path("MINT_MODELS_DEV").value_or(std::filesystem::path{});
     disabled_ = setting == "off";
     if (disabled_) {

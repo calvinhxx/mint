@@ -60,6 +60,16 @@ std::string encode(ContextWindow& window, const Turn& turn, TurnBudget& budget,
     return window.encode(std::move(body), turn, target, budget, codec_for(Api::Responses), {}, base);
 }
 
+std::uint64_t expected_tokens(std::string_view wire) {
+    std::size_t ascii = 0;
+    std::size_t non_ascii = 0;
+    for (const char raw : wire) {
+        if (static_cast<unsigned char>(raw) < 0x80u) ++ascii;
+        else ++non_ascii;
+    }
+    return static_cast<std::uint64_t>((ascii + 2u) / 3u) + static_cast<std::uint64_t>(non_ascii);
+}
+
 void file_index_regression() {
     // Use the six settled input counts from the live file-index task and synthetic opaque replay.
     // 使用文件索引实测的六次输入计数，回放中的不透明内容由测试合成。
@@ -109,7 +119,7 @@ void conservative_fallbacks() {
         append(turn, 700, "ok");
         change(turn, body, base, budget);
         const auto wire = encode(context, turn, budget, body, base);
-        check(budget.snapshot().reserved.input == wire.size() + 256);
+        check(budget.snapshot().reserved.input == expected_tokens(wire) + 256);
         check(!context.report().calibrated_requests);
     };
     fallback([](Turn& t, auto&, auto&, auto&) { t.messages.front().content[0] = 'X'; });
@@ -133,7 +143,7 @@ void conservative_fallbacks() {
         const auto outstanding = budget.snapshot().reserved;
         append(turn, 700, "ok");
         const auto wire = encode(context, turn, budget);
-        check(budget.snapshot().reserved.input == outstanding.input + wire.size() + 256);
+        check(budget.snapshot().reserved.input == outstanding.input + expected_tokens(wire) + 256);
         budget.settle({250, 0, 25}, true);
         check(budget.snapshot().reserved == outstanding);
     }
@@ -172,7 +182,7 @@ void projection(Api api, bool change_rule) {
     const auto held = budget.snapshot().reserved.input;
     if (change_rule) {
         check(context.report().shortened == 1);
-        check(held == wire.size() + 256);
+        check(held == expected_tokens(wire) + 256);
     } else {
         check(wire.size() + 256 > 3800 - 950);
         check(context.report().shortened == 0 && context.report().summary_included);
@@ -280,7 +290,7 @@ void gateway_identity(Api api) {
                 body[api == Api::Messages ? "system" : "instructions"] = turn.instructions;
         }
         const auto wire = context.encode(body, turn, 100000, budget, codec_for(next), {}, url);
-        check(!context.report().calibrated_requests && budget.snapshot().reserved.input == wire.size() + 256);
+        check(!context.report().calibrated_requests && budget.snapshot().reserved.input == expected_tokens(wire) + 256);
     };
     fallback(api, "https://second.invalid/v1", false);
     fallback(api, endpoint, true);
@@ -308,12 +318,81 @@ void gateway_identity(Api api) {
     previous.erase("tools");
     check(budget.snapshot().reserved.input == 2100 + last.size() - previous.dump().size() + 256);
 }
+void token_estimation_and_cache_features() {
+    // Verify ASCII source code avoids 3x overestimation while UTF-8/CJK stays conservative.
+    // 验证 ASCII 源代码避免 3 倍高估，而 UTF-8/CJK 仍保持每字节 1 token 的保守估算。
+    {
+        TurnBudget ascii_budget;
+        ContextWindow ascii_ctx;
+        Turn ascii_turn = question();
+        ascii_turn.messages.back().content = std::string(900, 'a');
+        const auto ascii_wire = encode(ascii_ctx, ascii_turn, ascii_budget);
+        const auto ascii_est = ascii_budget.snapshot().reserved.input;
+        check(ascii_est == expected_tokens(ascii_wire) + 256 && ascii_est * 2 < ascii_wire.size() + 256);
+
+        TurnBudget cjk_budget;
+        ContextWindow cjk_ctx;
+        Turn cjk_turn = question();
+        std::string cjk;
+        for (int i = 0; i < 300; ++i) cjk += "你";
+        cjk_turn.messages.back().content = cjk;
+        const auto cjk_wire = encode(cjk_ctx, cjk_turn, cjk_budget);
+        check(cjk_budget.snapshot().reserved.input == expected_tokens(cjk_wire) + 256);
+        check(cjk_budget.snapshot().reserved.input > 900 + 256);
+    }
+
+    // Verify historical tool traces are dropped oldest-first before full history pairs.
+    // 验证上下文受压时优先丢弃最早的历史工具轨迹，再淘汰完整历史问答对。
+    {
+        Turn turn;
+        turn.instructions = "Work.";
+        turn.messages = {{"user", "q0"}, {"assistant", "a0"},
+                         {"user", "q1"}, {"assistant", "a1"},
+                         {"user", "current"}};
+        turn.history_traces = {
+            {{"read_file", "src/a.cpp", false, std::string(140, 'x')}},
+            {{"edit_file", "src/b.cpp", true, "mismatch"}},
+        };
+        TurnBudget budget;
+        ContextWindow ctx;
+        const auto full_wire = encode(ctx, turn, budget, settings(), openai_base, 100000);
+        const auto full_json = Json::parse(full_wire);
+        check(full_json.at("input").at(1).at("content").get<std::string>().find("[Prior actions:") == 0);
+
+        TurnBudget tight_budget;
+        ContextWindow tight_ctx;
+        const auto target = full_wire.size() - 60;
+        const auto trimmed_wire = encode(tight_ctx, turn, tight_budget, settings(), openai_base, target);
+        const auto trimmed_json = Json::parse(trimmed_wire);
+        check(tight_ctx.report().omitted == 0);
+        check(trimmed_json.at("input").at(1).at("content").get<std::string>() == "a0");
+        check(trimmed_json.at("input").at(3).at("content").get<std::string>().find("[Prior actions:") == 0);
+    }
+
+    // Verify dynamically loaded directory rules attach at the latest step instead of message [0].
+    // 验证动态加载的目录规则附加在最新步骤，不修改消息 [0] 前缀。
+    {
+        Turn turn = question();
+        turn.project_instructions = "Root rule.";
+        append(turn, 20, "file bytes", Api::Responses);
+        turn.dynamic_instructions.push_back({"sub/AGENTS.md", "Subdir rule."});
+        TurnBudget budget;
+        ContextWindow ctx;
+        const auto wire = encode(ctx, turn, budget, settings(), openai_base, 100000);
+        const auto body = Json::parse(wire);
+        const auto& input = body.at("input");
+        check(input.at(0).dump().find("Subdir rule.") == std::string::npos);
+        check(input.back().dump().find("Subdir rule.") != std::string::npos);
+        check(ctx.report().project_sources.size() == 2);
+    }
+}
 } // namespace（匿名命名空间）
 
 int main() {
     file_index_regression();
     conservative_fallbacks();
     multimodal_budget();
+    token_estimation_and_cache_features();
     for (const auto api : {Api::Responses, Api::CompatibleResponses, Api::ChatCompletions, Api::Messages, Api::Gemini}) {
         projection(api, false);
         projection(api, true);

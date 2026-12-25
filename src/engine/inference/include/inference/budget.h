@@ -5,6 +5,7 @@
 #include <functional>
 #include <optional>
 #include <stdexcept>
+#include <vector>
 
 namespace mint {
 
@@ -25,8 +26,11 @@ struct Price {
     std::uint64_t long_threshold = 0;
     std::uint64_t long_input_multiplier = 2;
     std::uint64_t long_output_percent = 150;
+    bool unknown = false;
 
-    bool free() const { return !input && !cached && !output && !write; }
+    static constexpr Price unknown_rate() noexcept { return {0, 0, 0, 0, 0, 2, 150, true}; }
+    bool free() const { return !unknown && !input && !cached && !output && !write; }
+    bool unpriced() const noexcept { return unknown; }
     bool valid() const;
 };
 
@@ -69,6 +73,7 @@ struct BudgetSnapshot {
     bool cache_complete = false;
     bool overrun = false;
     ReservedUsage reserved{};
+    bool unpriced = false;
 
     bool has_confirmed_usage() const { return input > reserved.input || output > reserved.output; }
     // Advisory only. Forecast similar requests without assuming another cache hit.
@@ -94,6 +99,7 @@ public:
                                   std::function<void()> before_first = {}) const;
     TurnBudget child_budget(bool parallel, bool second, std::function<void()> before_first = {}) const;
     void include_child(const TurnBudget& child, bool second);
+    void include_child(const TurnBudget& child, std::size_t slot);
     // Spend only the balance after the answer. The summary total is a subset of the question total.
     // 摘要仅使用回答后的余额，摘要费用已包含在本轮总额中。
     TurnBudget summary_budget() const;
@@ -113,13 +119,14 @@ public:
     void settle_output(std::uint64_t known_input, std::uint64_t output);
     void settle(Usage actual, bool cache_reported);
     BudgetSnapshot snapshot() const;
-    // The child role aggregates both slots. Summary charges belong only to the turn total.
-    // 子代理角色汇总两个槽位，摘要费用仅计入整轮总额。
+    // The child role aggregates all worker slots. Summary charges belong only to the turn total.
+    // 子代理角色汇总全部工作槽位，摘要费用仅计入整轮总额。
     BudgetSnapshot role_snapshot(bool subagent) const;
-    BudgetSnapshot child_snapshot(bool second) const { return roles_[second ? 2 : 1].snapshot(); }
+    BudgetSnapshot child_snapshot(bool second) const;
+    BudgetSnapshot child_snapshot(std::size_t slot) const;
+    bool unpriced() const noexcept { return unpriced_; }
     const BudgetLimits& limits() const { return limits_; }
-    std::size_t requests(bool subagent) const { return subagent ? roles_[1].requests + roles_[2].requests
-                                                              : roles_[0].requests; }
+    std::size_t requests(bool subagent) const;
     std::uint64_t output_limit() const { return limits_.per_request; }
     std::uint64_t cost_limit() const { return limits_.nano_usd; }
 
@@ -130,6 +137,7 @@ private:
         std::size_t requests = 0;
         std::size_t unconfirmed = 0;
         bool complete_cache_data = true;
+        bool unpriced = false;
         ReservedUsage reserved{};
         BudgetSnapshot snapshot(bool overrun = false) const;
         Tally& operator+=(const Tally& other);
@@ -140,10 +148,12 @@ private:
     };
 
     Tally total() const;
+    Tally& child_slot(std::size_t slot);
     void replace_hold(ReservedUsage hold);
     void adjust_pending(std::uint64_t known_input, std::uint64_t output, bool output_confirmed);
     BudgetLimits limits_;
-    Tally roles_[3];
+    Tally primary_{};
+    std::vector<Tally> children_;
     Tally summary_{};
     bool summary_overrun_ = false;
     bool summary_only_ = false;
@@ -155,6 +165,7 @@ private:
     bool overrun_ = false;
     bool out_of_range_ = false;
     bool run_limited_ = false;
+    bool unpriced_ = false;
 };
 
 } // namespace mint（命名空间结束）

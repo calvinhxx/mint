@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <filesystem>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -54,6 +55,22 @@ std::uint64_t require_uint(const std::string& key, const Json& value,
     if (number < minimum || number > maximum)
         throw std::runtime_error("Out-of-range integer for config.json key: " + key);
     return number;
+}
+
+std::optional<std::string> read_regular_config_file(const fs::path& path, std::size_t max_bytes,
+                                                     std::string_view label) {
+    const auto read = platform::read_regular_file(path, max_bytes);
+    switch (read.status) {
+    case platform::ReadFileStatus::Ok: return read.content;
+    case platform::ReadFileStatus::NotFound: return std::nullopt;
+    case platform::ReadFileStatus::NotRegular:
+        throw std::runtime_error(std::string(label) + " must be a regular file without symbolic links.");
+    case platform::ReadFileStatus::TooLarge:
+        throw std::runtime_error(std::string(label) + " exceeds 64 KiB or cannot be sized.");
+    case platform::ReadFileStatus::Failed:
+        throw std::runtime_error("Cannot read " + std::string(label) + ".");
+    }
+    throw std::runtime_error("Cannot read " + std::string(label) + ".");
 }
 
 } // namespace（匿名命名空间）
@@ -198,16 +215,38 @@ UserConfig parse_user_config(std::string_view text) {
     return config;
 }
 
+namespace {
+
+std::string credential_store_label() {
+    const auto name = platform::keychain_backend_name();
+    if (name.empty() || name == "unavailable") return "Credential store";
+    return std::string(name);
+}
+
+} // namespace（匿名命名空间）
+
 bool keychain_supported() noexcept { return platform::keychain_available(); }
 
+std::string_view keychain_backend_name() noexcept { return platform::keychain_backend_name(); }
+
 void store_provider_key(std::string_view provider, std::string_view key) {
-    if (!official(provider)) throw std::runtime_error("Keychain requires a supported official provider.");
+    if (!official(provider))
+        throw std::runtime_error(credential_store_label() + " requires a supported official provider.");
     if (key.empty() || key.size() > 4096 || !std::ranges::all_of(key, [](char c) { return c > 32 && c < 127; }))
         throw std::runtime_error("Expected a nonempty API key without spaces or control characters.");
     const auto entries = routes::vendors();
     const auto item = std::ranges::find(entries, provider, &routes::ProviderDefaults::name);
     if (item == entries.end()) throw std::runtime_error("Unknown provider.");
     platform::store_keychain_key(item->key_variable, key);
+}
+
+void delete_provider_key(std::string_view provider) {
+    if (!official(provider))
+        throw std::runtime_error(credential_store_label() + " requires a supported official provider.");
+    const auto entries = routes::vendors();
+    const auto item = std::ranges::find(entries, provider, &routes::ProviderDefaults::name);
+    if (item == entries.end()) throw std::runtime_error("Unknown provider.");
+    platform::delete_keychain_key(item->key_variable);
 }
 
 std::string change_model_preference(std::string_view text, std::string_view action,
@@ -217,6 +256,10 @@ std::string change_model_preference(std::string_view text, std::string_view acti
     if (action == "keychain") {
         auto providers = current.keychain_providers;
         if (std::ranges::find(providers, provider) == providers.end()) providers.emplace_back(provider);
+        data["keychain_providers"] = providers;
+    } else if (action == "unkeychain") {
+        auto providers = current.keychain_providers;
+        std::erase(providers, provider);
         data["keychain_providers"] = providers;
     } else if (action == "default") {
         // Never move a user-specific endpoint or price override onto a different provider.
@@ -247,19 +290,8 @@ std::string change_model_preference(std::string_view text, std::string_view acti
 UserConfig load_user_config() {
     const auto home = platform::mint_home();
     if (!home) return {};
-    const auto path = *home / "config.json";
-    const auto read = platform::read_regular_file(path, max_config_bytes);
-    switch (read.status) {
-    case platform::ReadFileStatus::Ok: return parse_user_config(read.content);
-    case platform::ReadFileStatus::NotFound: return {};
-    case platform::ReadFileStatus::NotRegular:
-        throw std::runtime_error("config.json must be a regular file without symbolic links.");
-    case platform::ReadFileStatus::TooLarge:
-        throw std::runtime_error("config.json exceeds 64 KiB or cannot be sized.");
-    case platform::ReadFileStatus::Failed:
-        throw std::runtime_error("Cannot read config.json.");
-    }
-    throw std::runtime_error("Cannot read config.json.");
+    const auto text = read_regular_config_file(*home / "config.json", max_config_bytes, "config.json");
+    return text ? parse_user_config(*text) : UserConfig{};
 }
 
 } // namespace mint（命名空间结束）

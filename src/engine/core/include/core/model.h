@@ -8,11 +8,16 @@
 
 #include <functional>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
 
 namespace mint {
+
+struct ContextLengthExceeded : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
 
 // Inline binary attachment encoded for one turn without persisting into plain-text session history.
 // 仅在单轮请求中内联发送的二进制附件，不写入纯文本会话历史。
@@ -34,7 +39,7 @@ struct ModelReply {
     bool refused = false;
 };
 
-enum class FeedbackKind { None, OutputSchema, Verification, UserGuidance };
+enum class FeedbackKind { None, OutputSchema, Verification, UserGuidance, StopHook };
 
 struct Step {
     ModelReply reply;
@@ -93,6 +98,12 @@ struct Turn {
     // 项目指引属于用户级上下文，独立于宿主指令和对话历史。
     std::string project_instructions{};
     ProjectRules scoped_instructions{};
+    // Dynamically discovered subdirectory rules append at the latest step to keep prefix caches warm.
+    // 动态发现的子目录规则附加在最新步骤，避免修改历史前缀而击穿缓存。
+    ProjectRules dynamic_instructions{};
+    // Compact historical tool traces aligned with retained exchanges in messages.
+    // 与 messages 中保留问答对对齐的精简历史工具轨迹。
+    std::vector<std::vector<ToolTrace>> history_traces{};
     // Historical data is never part of the host policy or the durable project rules.
     // 对话摘录属于历史数据，不构成宿主策略或项目规则。
     ConversationSummary summary{};

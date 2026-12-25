@@ -10,6 +10,7 @@
 namespace mint {
 
 struct ModelsDevSnapshot;
+struct SessionKeys;
 
 // The registry enriches provider IDs. It never turns a public entry into an account entitlement.
 // 注册表只补充服务商返回的模型信息，不把公开目录条目视为账号授权。
@@ -19,7 +20,9 @@ public:
     // 发现和切换模型时沿用启动配置，公开模型元数据可以独立刷新。
     explicit ModelRegistry(UserConfig defaults = load_user_config());
     std::vector<ProviderStatus> providers(const ModelChoice& active) const override;
+    bool import_user_key(std::string_view name) override;
     std::vector<std::string> favorite_models() const override { return defaults_.favorite_models; }
+    ModelCatalog local_catalog(const ModelChoice& choice) const override;
     ModelCatalog discover(const ModelChoice& choice, bool refresh = false,
                           const std::function<bool()>& cancelled = {}) override;
     ModelRouter configure(const ModelOptions& options, const ModelCatalog* catalog = nullptr) const override;
@@ -35,6 +38,7 @@ private:
     bool read_metadata(bool fresh_only);
     void update(bool force, const std::function<bool()>& cancelled);
     UserConfig defaults_;
+    std::shared_ptr<SessionKeys> session_keys_;
     std::filesystem::path local_file_;
     std::shared_ptr<const ModelsDevSnapshot> snapshot_;
     std::string status_;

@@ -50,7 +50,9 @@ UserConfig load_user_config();
 std::string change_model_preference(std::string_view config, std::string_view action,
                                     std::string_view provider, std::string_view model);
 bool keychain_supported() noexcept;
+std::string_view keychain_backend_name() noexcept;
 void store_provider_key(std::string_view provider, std::string_view key);
+void delete_provider_key(std::string_view provider);
 
 std::size_t budget_env_count(const char* name, std::size_t fallback,
                              std::size_t minimum, std::size_t maximum);

@@ -168,7 +168,9 @@ def test_semantic_summary(mint, root, server):
         assert archive["summary"]["exchanges"] == 14 and archive["exchanges"][-1]["answer"] == main_answer
         assert "Requests 2/" in log and "Summary (included)" in log
         if isinstance(invalid, tuple) and invalid[0] == 503:
-            held = len(encoded(recovery_note).encode()) + 256 + 2 * recovery_note["max_output_tokens"]
+            raw = encoded(recovery_note).encode()
+            ascii_bytes = sum(1 for b in raw if b < 128)
+            held = (ascii_bytes + 2) // 3 + (len(raw) - ascii_bytes) + 256 + 2 * recovery_note["max_output_tokens"]
             assert "unconfirmed" in log and f"Reserved ${held / 1e6:.6f}" in log, log
         else:
             assert "$0.027680" in log
@@ -176,7 +178,9 @@ def test_semantic_summary(mint, root, server):
     # A smaller summary cap shrinks its output without changing the primary request.
     # 限制摘要单次费用时，只缩小摘要输出，不改变主请求。
     saved.write_bytes(before)
-    cap = (len(encoded(note).encode()) + 256 + 2 * 256) / 1e6
+    raw_note = encoded(note).encode()
+    note_ascii = sum(1 for b in raw_note if b < 128)
+    cap = ((note_ascii + 2) // 3 + (len(raw_note) - note_ascii) + 256 + 2 * 256) / 1e6
     _, (unchanged, limited) = run("current-question", observed(), memo, MINT_SUMMARY_USD=f"{cap:.6f}")
     assert unchanged == main and limited["max_output_tokens"] == 256
 

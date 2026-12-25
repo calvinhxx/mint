@@ -72,6 +72,8 @@ public:
     }
 
     bool finalize_messages(Json& input, const Json&) const override {
+        // Rely on top-level automatic cache_control without mutating historical messages between steps.
+        // 依赖顶层自动 cache_control，避免在步骤间改写历史消息结构而破坏前缀匹配。
         return normalize_adjacent_messages(input, *this);
     }
 };

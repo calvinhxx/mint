@@ -8,6 +8,7 @@
 #include "support/environment.h"
 #include "support/temp_dir.h"
 
+#include <algorithm>
 #include <stdexcept>
 
 namespace {
@@ -37,6 +38,36 @@ constexpr auto sample = R"({
 })";
 
 using mint::test::check;
+
+void session_key_scope() {
+    // Use fake in-memory keys. Never read or modify the user's stored credentials.
+    // 仅使用内存中的模拟密钥，不读取或修改用户保存的凭据。
+    const test::EnvVar endpoint("OPENAI_BASE_URL", openai_base);
+    const test::EnvVar key("OPENAI_API_KEY");
+    const test::EnvVar child_base("MINT_SUBAGENT_BASE_URL", "https://other.invalid/v1");
+    const test::EnvVar child_key("MINT_SUBAGENT_API_KEY");
+    const test::EnvVar rate("MINT_PRICE_PER_MTOK");
+    const test::EnvVar child_rate("MINT_SUBAGENT_PRICE_PER_MTOK");
+    const ModelChoice choice{"openai", "gpt-5.4-mini"};
+    const UserConfig defaults;
+    auto route = routes::primary_route(choice, defaults);
+    check(route.key.official_provider == "openai");
+    auto keys = std::make_shared<SessionKeys>();
+    route.key.session = keys;
+    keys->values.emplace("OPENAI_API_KEY", "session-placeholder");
+    check(api_key(route.key) == "session-placeholder" && !route.key.can_import());
+    auto child = routes::child_route(choice, defaults, route);
+    check(child.key.official_provider.empty() && !child.key.session);
+    check(test::expect_error([&] { api_key(child.key); }).find("MINT_SUBAGENT_API_KEY") != std::string::npos);
+    key.set("explicit-placeholder");
+    check(api_key(route.key) == "explicit-placeholder" && !route.key.can_import());
+    key.set();
+    endpoint.set("https://gateway.invalid/v1");
+    auto gateway = routes::primary_route(choice, defaults);
+    gateway.key.session = keys;
+    check(gateway.key.official_provider.empty() && !gateway.key.can_import());
+    check(test::expect_error([&] { api_key(gateway.key); }) == "Set OPENAI_API_KEY for this provider.");
+}
 
 void reasoning_routes(const ModelRegistry& registry) {
     using enum ReasoningEffort;
@@ -96,9 +127,40 @@ void window_limits(const ModelRegistry& registry) {
     window.set();
     check(registry.configure(options, &catalog).primary().window.context == 0);
 }
+
+void unpriced_fallback(const ModelRegistry& registry) {
+    const test::EnvVar endpoint("OPENAI_BASE_URL", openai_base);
+    const test::EnvVar rate("MINT_PRICE_PER_MTOK");
+    const test::EnvVar allow_unpriced("MINT_ALLOW_UNPRICED");
+    const test::EnvVar run_usd("MINT_RUN_USD");
+    const test::EnvVar turn_usd("MINT_TURN_USD");
+    ModelOptions options;
+    options.primary = {"openai", "unknown-unpriced-model"};
+
+    // Fail closed by default unless MINT_ALLOW_UNPRICED=1 is explicitly opted in.
+    // 默认按故障闭锁拒绝未知价格模型，除非显式设置 MINT_ALLOW_UNPRICED=1。
+    check(test::expect_error([&] { static_cast<void>(registry.configure(options)); })
+              .find("MINT_PRICE_PER_MTOK") != std::string::npos);
+
+    // With MINT_ALLOW_UNPRICED=1 and no explicit USD caps, fall back to token-only limits.
+    // 设置 MINT_ALLOW_UNPRICED=1 且无显式美元上限时，回退到仅按 token 上限运行。
+    allow_unpriced.set("1");
+    const auto router = registry.configure(options);
+    check(router.primary().price.unpriced() &&
+          router.primary().price_source == "unpriced (token limits only)");
+
+    run_usd.set("1.00");
+    check(test::expect_error([&] { static_cast<void>(registry.configure(options)); })
+              .find("MINT_PRICE_PER_MTOK") != std::string::npos);
+    run_usd.set();
+    turn_usd.set("0.50");
+    check(test::expect_error([&] { static_cast<void>(registry.configure(options)); })
+              .find("MINT_PRICE_PER_MTOK") != std::string::npos);
+}
 } // namespace（匿名命名空间）
 
 int main() {
+    session_key_scope();
     {
         // Exercise route selection only. Tests never open a user Keychain.
         // 只测试路由选择，测试不打开用户的钥匙串。
@@ -142,8 +204,21 @@ int main() {
     const test::EnvVar home("MINT_HOME", temp.path);
     const test::EnvVar catalog_path("MINT_MODELS_DEV", file);
     ModelRegistry registry;
+    {
+        const test::EnvVar endpoint("OPENAI_BASE_URL", openai_base);
+        const test::EnvVar price("MINT_PRICE_PER_MTOK");
+        const auto local = registry.local_catalog({"openai", {}});
+        check(local.local_only && local.provider == "openai");
+        check(std::ranges::count(local.entries, "gpt-5.4-mini", &CatalogEntry::id) == 1);
+        check(std::ranges::count(local.entries, "new", &CatalogEntry::id) == 1);
+        check(std::ranges::count(local.entries, "metadata-only", &CatalogEntry::id) == 0);
+        check(std::ranges::count(local.entries, "claude-sonnet-5-5", &CatalogEntry::id) == 0);
+        endpoint.set("https://custom.invalid/v1");
+        check(registry.local_catalog({"openai", {}}).entries.empty());
+    }
     reasoning_routes(registry);
     window_limits(registry);
+    unpriced_fallback(registry);
     CatalogEntry dated{"gpt-5.4-2026-03-05", {}, {}};
     dated.capabilities.max_output_tokens = 130;
     registry.enrich("openai", openai_base, dated);

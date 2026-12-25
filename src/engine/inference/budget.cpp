@@ -8,6 +8,7 @@
 namespace mint {
 
 bool Price::valid() const {
+    if (unknown) return true;
     if (long_threshold && (!long_input_multiplier || !long_output_percent ||
                            long_threshold > TurnBudget::maximum_tokens)) return false;
     if (free()) return true;
@@ -39,6 +40,7 @@ Price tier(Price price, std::uint64_t input) {
 }
 
 std::uint64_t cost(Usage usage, Price price) {
+    if (price.unpriced()) return 0;
     price = tier(price, usage.input);
     const auto uncached = usage.input - usage.cached;
     // Reads, writes and ordinary input are disjoint. Reserve at the higher rate when unknown.
@@ -79,6 +81,7 @@ BudgetSnapshot& BudgetSnapshot::operator+=(const BudgetSnapshot& other) noexcept
     nano_usd = add_capped(nano_usd, other.nano_usd);
     reserved += other.reserved;
     overrun = overrun || other.overrun;
+    unpriced = unpriced || other.unpriced;
     return *this;
 }
 
@@ -109,31 +112,53 @@ TurnBudget::Tally& TurnBudget::Tally::operator+=(const Tally& other) {
     unconfirmed += other.unconfirmed;
     reserved += other.reserved;
     complete_cache_data = complete_cache_data && other.complete_cache_data;
+    unpriced = unpriced || other.unpriced;
     return *this;
 }
 
+TurnBudget::Tally& TurnBudget::child_slot(std::size_t slot) {
+    if (slot >= children_.size()) children_.resize(slot + 1);
+    return children_[slot];
+}
+
 TurnBudget::Tally TurnBudget::total() const {
-    auto sum = roles_[0];
-    sum += roles_[1];
-    sum += roles_[2];
+    auto sum = primary_;
+    for (const auto& child : children_) sum += child;
     sum += summary_;
     return sum;
 }
 
 BudgetSnapshot TurnBudget::Tally::snapshot(bool overrun) const {
     return {requests, unconfirmed, tokens.input, tokens.cached, tokens.output, nanos,
-            tokens.input && !unconfirmed && complete_cache_data, overrun, reserved};
+            tokens.input && !unconfirmed && complete_cache_data, overrun, reserved, unpriced};
 }
 
 BudgetSnapshot TurnBudget::snapshot() const {
-    return total().snapshot(overrun_);
+    auto snap = total().snapshot(overrun_);
+    snap.unpriced = snap.unpriced || unpriced_;
+    return snap;
 }
 
 BudgetSnapshot TurnBudget::role_snapshot(bool subagent) const {
-    if (!subagent) return roles_[0].snapshot();
-    auto children = roles_[1];
-    children += roles_[2];
+    if (!subagent) return primary_.snapshot();
+    Tally children{};
+    for (const auto& child : children_) children += child;
     return children.snapshot();
+}
+
+BudgetSnapshot TurnBudget::child_snapshot(std::size_t slot) const {
+    return slot < children_.size() ? children_[slot].snapshot() : BudgetSnapshot{};
+}
+
+BudgetSnapshot TurnBudget::child_snapshot(bool second) const {
+    return child_snapshot(static_cast<std::size_t>(second ? 1u : 0u));
+}
+
+std::size_t TurnBudget::requests(bool subagent) const {
+    if (!subagent) return primary_.requests;
+    std::size_t count = 0;
+    for (const auto& child : children_) count += child.requests;
+    return count;
 }
 
 TurnBudget TurnBudget::child_budget_share(std::size_t workers, std::size_t slot_index,
@@ -162,12 +187,20 @@ TurnBudget TurnBudget::child_budget(bool parallel, bool second, std::function<vo
     return child_budget_share(parallel ? 2u : 1u, (parallel && second) ? 1u : 0u, std::move(before_first));
 }
 
-void TurnBudget::include_child(const TurnBudget& child, bool second) {
-    roles_[second ? 2 : 1] += child.total();
+void TurnBudget::include_child(const TurnBudget& child, std::size_t slot) {
+    const auto merged = child.total();
+    child_slot(slot) += merged;
+    // Propagate unpriced status from any child request without relaxing token limits.
+    // 传递任意子代理请求的未定价标记，同时保持 token 上限不变。
+    unpriced_ = unpriced_ || child.unpriced_ || merged.unpriced;
     pending_ = {};
     const auto used = total();
     overrun_ = overrun_ || child.overrun_ || used.tokens.input > limits_.input ||
                used.tokens.output > limits_.output || used.nanos > limits_.nano_usd;
+}
+
+void TurnBudget::include_child(const TurnBudget& child, bool second) {
+    include_child(child, static_cast<std::size_t>(second ? 1u : 0u));
 }
 
 TurnBudget TurnBudget::summary_budget() const {
@@ -183,7 +216,9 @@ TurnBudget TurnBudget::summary_budget() const {
 }
 
 void TurnBudget::include_summary(const TurnBudget& summary) {
-    summary_ += summary.total();
+    const auto merged = summary.total();
+    summary_ += merged;
+    unpriced_ = unpriced_ || summary.unpriced_ || merged.unpriced;
     summary_overrun_ = summary_overrun_ || summary.overrun_;
     pending_ = {};
     const auto used = total();
@@ -205,7 +240,7 @@ std::uint64_t TurnBudget::input_room() const {
 
     // Retain unconfirmed charges from both roles, then allow for the next model's minimum output.
     // 保留两个角色尚未确认的费用，再为下一模型的最小输出预留费用。
-    if (active_.price.free()) return limits_.input - used.tokens.input;
+    if (active_.price.free() || active_.price.unpriced()) return limits_.input - used.tokens.input;
     if (used.nanos >= limits_.nano_usd) return 0;
     const auto balance = limits_.nano_usd - used.nanos;
     const auto capacity = [balance](Price price) -> std::uint64_t {
@@ -236,7 +271,7 @@ std::uint64_t TurnBudget::reserve(std::uint64_t input_estimate, std::optional<st
     if (model_limit) output = std::min(output, *model_limit);
     const auto cost_error = run_limited_ ? "Run cost budget exceeded. This request was not sent."
                                          : "Turn cost budget exceeded.";
-    if (!price.free()) {
+    if (!price.free() && !price.unpriced()) {
         const auto input_rate = std::max(price.input, price.write);
         if (used.nanos >= limits_.nano_usd || input_estimate > (limits_.nano_usd - used.nanos) / input_rate)
             throw BudgetExceeded(cost_error);
@@ -251,7 +286,13 @@ std::uint64_t TurnBudget::reserve(std::uint64_t input_estimate, std::optional<st
     }
     reserved_ = active_;
     pending_ = {input_estimate, 0, output};
-    auto& role = roles_[reserved_.subagent];
+    auto& role = reserved_.subagent ? child_slot(0) : primary_;
+    if (reserved_.price.unpriced()) {
+        // Track unpriced usage explicitly so UIs never show $0.000 as a real price.
+        // 显式记录未定价用量，避免界面把未知价格误显示为 $0.000。
+        unpriced_ = true;
+        role.unpriced = true;
+    }
     role.tokens.input += input_estimate;
     role.tokens.output += output;
     pending_hold_ = {input_estimate, output, cost(pending_, reserved_.price)};
@@ -265,7 +306,7 @@ std::uint64_t TurnBudget::reserve(std::uint64_t input_estimate, std::optional<st
 // Only the current request can release its own hold. Previous unconfirmed amounts stay in the tally.
 // 仅当前请求可释放自身预留，之前未确认的金额继续保留在汇总中。
 void TurnBudget::replace_hold(ReservedUsage hold) {
-    auto& held = roles_[reserved_.subagent].reserved;
+    auto& held = (reserved_.subagent ? child_slot(0) : primary_).reserved;
     held.input -= pending_hold_.input;
     held.output -= pending_hold_.output;
     held.nano_usd -= pending_hold_.nano_usd;
@@ -294,7 +335,7 @@ void TurnBudget::adjust_pending(std::uint64_t known_input, std::uint64_t output,
     const auto input = std::max(known_input, pending_.input);
     if (input > maximum_tokens || output > maximum_tokens) out_of_range_ = true;
     if (input <= maximum_tokens && output <= maximum_tokens) {
-        auto& role = roles_[reserved_.subagent];
+        auto& role = reserved_.subagent ? child_slot(0) : primary_;
         role.nanos -= cost(pending_, reserved_.price);
         role.tokens.input += input - pending_.input;
         role.tokens.output = role.tokens.output - pending_.output + output;
@@ -325,7 +366,7 @@ void TurnBudget::settle(Usage actual, bool cache_reported) {
     const bool over_cap = actual.output > pending_.output;
     // Reconcile only this request at its original rate, even if the next model is already selected.
     // 即使已选定下一模型，也仅按本次请求预留时的费率核算本次用量。
-    auto& role = roles_[reserved_.subagent];
+    auto& role = reserved_.subagent ? child_slot(0) : primary_;
     role.complete_cache_data = role.complete_cache_data && cache_reported;
     role.tokens.input = role.tokens.input - pending_.input + actual.input;
     role.tokens.output = role.tokens.output - pending_.output + actual.output;

@@ -65,7 +65,13 @@ def test_chat_completions(mint, root, server):
     expected = 1000 + second_size - first_size + 256
     assert "Measured input prefix" in log and f"Last input reservation {expected} tokens" in log
     partial = (200, dict(first_reply[1], usage={"completion_tokens": 100, "total_tokens": 1100}))
-    _, log, _ = run(partial, fail=True, MINT_TURN_INPUT_TOKENS=str(first_size + second_size + 2 * 256 - 1))
+    import json
+    def est_body(body):
+        raw = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode()
+        asc = sum(1 for b in raw if b < 128)
+        return (asc + 2) // 3 + (len(raw) - asc) + 256
+    est_total = est_body(first) + est_body(second)
+    _, log, _ = run(partial, fail=True, MINT_TURN_INPUT_TOKENS=str(est_total - 1))
     assert "usage unconfirmed" in log and "input budget exceeded" in log
 
     # Free loopback route strips Authorization header.

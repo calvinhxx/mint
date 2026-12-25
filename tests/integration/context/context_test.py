@@ -86,7 +86,10 @@ def test_context(mint, root, server):
     # 仅金额余量不足也会触发压缩。不得预先抵扣下次请求的缓存费用。
     log, (_, _, by_cost) = run(a, b, end, MINT_TURN_USD="0.012")
     assert by_cost == trimmed and "Requests 3/8" in log
-    cap = (12000000 - 2 * 930000 - (actual + 256) * 750) // 4500
+    raw = json.dumps(server.calls[-1][2], ensure_ascii=False, separators=(",", ":")).encode()
+    ascii_bytes = sum(1 for b in raw if b < 128)
+    est = (ascii_bytes + 2) // 3 + (len(raw) - ascii_bytes) + 256
+    cap = (12000000 - 2 * 930000 - est * 750) // 4500
     assert server.calls[-1][2]["max_output_tokens"] == cap
     assert 100 <= cap < 4096
 

@@ -57,6 +57,7 @@ struct TurnUsage {
     std::string model;
     std::array<std::string, 2> children{};
     SummaryStatus summary_status = SummaryStatus::None;
+    std::optional<std::size_t> step_limit{};
 };
 
 } // namespace mint（命名空间结束）

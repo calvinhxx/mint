@@ -10,11 +10,21 @@ bool KeySource::uses_keychain() const {
     return keychain && !std::getenv(variable.c_str());
 }
 
+bool KeySource::can_import() const {
+    return !official_provider.empty() && !keychain && !std::getenv(variable.c_str()) &&
+           (!session || !session->values.contains(variable)) && platform::has_user_environment_key(variable);
+}
+
 std::string api_key(const KeySource& source) {
     const auto* value = std::getenv(source.variable.c_str());
     std::string key;
     if (value) key = value;
     else if (source.keychain) key = platform::read_keychain_key(source.variable);
+    else if (!source.official_provider.empty() && source.session && source.session->values.contains(source.variable))
+        key = source.session->values.at(source.variable);
+    else if (source.can_import())
+        throw UserKeyAvailable(source.variable + " is set in Windows user variables but missing from this process. "
+            "Run /connect " + std::string(source.official_provider) + " env in Mint or restart your terminal.");
     key.erase(0, key.find_first_not_of(" \t\r\n"));
     if (!key.empty()) key.erase(key.find_last_not_of(" \t\r\n") + 1);
     if (key.empty() || key.find_first_of("\r\n") != key.npos || key.find('\0') != key.npos)

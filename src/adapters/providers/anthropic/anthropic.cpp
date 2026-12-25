@@ -20,9 +20,20 @@ Json request_settings(const Turn& turn, const ModelProfile& profile, std::uint64
         tools.push_back({{"name", tool.name}, {"description", tool.description},
                          {"input_schema", tool_schema(tool, false)}});
     }
+    // Pin explicit ephemeral cache breakpoints on the system block and final tool definition.
+    // 在 system 块和最后一个工具定义上放置显式 ephemeral 缓存断点。
+    if (!tools.empty()) {
+        tools.back()["cache_control"] = {{"type", "ephemeral"}};
+    }
+    Json system = Json::array({{{"type", "text"},
+                                {"text", turn.instructions},
+                                {"cache_control", {{"type", "ephemeral"}}}}});
+    // Pin explicit ephemeral breakpoints on system/tools plus top-level automatic caching (3 <= 4 limit).
+    // 在 system、最后一个工具及顶层设置 ephemeral 缓存断点（共 3 个，不超过 Anthropic 的 4 个上限）。
     Json body{
-        {"model", model}, {"system", turn.instructions},
-        {"tools", std::move(tools)}, {"cache_control", {{"type", "ephemeral"}}}
+        {"model", model}, {"system", std::move(system)},
+        {"tools", std::move(tools)},
+        {"cache_control", {{"type", "ephemeral"}}}
     };
     if (turn.answer_only) body["tool_choice"] = {{"type", "none"}};
     if (!turn.subagent && !turn.output_schema_json.empty()) {

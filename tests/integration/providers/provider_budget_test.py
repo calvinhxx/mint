@@ -11,8 +11,14 @@ from support.messages import reply, tool
 from support.responses import CALL, KEY, MESSAGE, call, completed
 
 
+def raw_size(body):
+    return len(json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode())
+
+
 def estimate(body):
-    return len(json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode()) + 256
+    raw = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode()
+    ascii_bytes = sum(1 for b in raw if b < 128)
+    return (ascii_bytes + 2) // 3 + (len(raw) - ascii_bytes) + 256
 
 
 def test_prices(mint, root, server):
@@ -102,9 +108,9 @@ def calibrated_cost(mint, root, server):
                            MINT_MAX_OUTPUT_TOKENS="128", **route)
         result = run_cli(mint, root, server, "inspect", env=env, replies=(first, end))
         assert result.returncode == 0, result
-        initial, followup = (estimate(body) for _, _, body in server.calls)
+        initial, followup = (raw_size(body) for _, _, body in server.calls)
         reserved = 1000 + followup - initial + 256
-        assert 3500 <= reserved < followup and f"Last input reservation {reserved} tokens" in result.stderr
+        assert 3500 <= reserved < followup + 256 and f"Last input reservation {reserved} tokens" in result.stderr
         # Leave exactly the minimum output at the write rate, then one nanodollar less.
         # 按缓存写入单价预留后恰好容纳最小输出，再将总额降低一纳美元。
         bound = spent + reserved * 1250 + 16 * 3000

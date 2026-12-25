@@ -316,7 +316,8 @@ std::optional<std::string> validate_value(const Json& schema, const Json& value,
 OutputSchema load_output_schema(const std::string& path) {
     if (path.empty() || !is_text(path) || unsafe_display(path))
         throw std::runtime_error("Invalid --output-schema file path.");
-    const auto read = platform::read_regular_file(fs::path(path), static_cast<std::size_t>(max_schema_bytes));
+    const fs::path file(std::u8string(path.begin(), path.end()));
+    const auto read = platform::read_regular_file(file, static_cast<std::size_t>(max_schema_bytes));
     switch (read.status) {
     case platform::ReadFileStatus::Ok: break;
     case platform::ReadFileStatus::NotFound:

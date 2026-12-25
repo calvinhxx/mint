@@ -1,6 +1,7 @@
 #include "common/http_provider.h"
 #include "common/api_auth.h"
 #include "core/cancellation.h"
+#include "core/text.h"
 #include "transport/event_stream.h"
 
 #include <nlohmann/json.hpp>
@@ -38,10 +39,91 @@ struct SafeErrorDetail {
     std::string code;
     std::string type;
     std::string status;
+    std::string excerpt;
 };
 
-// Extract only allowlisted identifier tokens; never surface raw error.message.
-// 仅提取安全的标识字段，禁止将原始 error.message 暴露给用户。
+bool equals_ascii_ci(std::string_view a, std::string_view b) noexcept {
+    if (a.size() != b.size()) return false;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(a[i])) != std::tolower(static_cast<unsigned char>(b[i])))
+            return false;
+    }
+    return true;
+}
+
+bool is_token_char(unsigned char ch) noexcept {
+    return std::isalnum(ch) || ch == '_' || ch == '-' || ch == '.' || ch == '+';
+}
+
+bool is_value_boundary(unsigned char ch) noexcept {
+    return std::isspace(ch) || ch == '&' || ch == ';' || ch == ',' || ch == '"' || ch == '\'' || ch == '}';
+}
+
+// Sanitize provider error messages by stripping control chars, redacting secrets, and bounding length.
+// 清洗服务端错误文本：去除控制字符、脱敏密钥并限制长度。
+std::string sanitize_error_excerpt(std::string_view raw) {
+    if (raw.empty()) return {};
+    std::string flat;
+    flat.reserve(std::min<std::size_t>(raw.size(), 512));
+    bool last_space = true;
+    for (const char value : raw) {
+        const auto ch = static_cast<unsigned char>(value);
+        if (ch < 0x20u || ch == 0x7fu || std::isspace(ch)) {
+            if (!last_space) {
+                flat.push_back(' ');
+                last_space = true;
+            }
+        } else {
+            flat.push_back(value);
+            last_space = false;
+        }
+        if (flat.size() >= 512) break;
+    }
+    while (!flat.empty() && flat.back() == ' ') flat.pop_back();
+
+    std::string out;
+    out.reserve(flat.size());
+    for (std::size_t i = 0; i < flat.size();) {
+        const std::string_view rest(flat.data() + i, flat.size() - i);
+        const bool at_word_start = i == 0 ||
+                                   (!std::isalnum(static_cast<unsigned char>(flat[i - 1])) && flat[i - 1] != '_');
+        if (at_word_start && rest.size() > 7 && equals_ascii_ci(rest.substr(0, 7), "bearer ")) {
+            out += "Bearer [redacted]";
+            i += 7;
+            while (i < flat.size() && !is_value_boundary(static_cast<unsigned char>(flat[i]))) ++i;
+            continue;
+        }
+        if (at_word_start && rest.size() > 3 && rest.starts_with("sk-")) {
+            out += "[redacted]";
+            i += 3;
+            while (i < flat.size() && is_token_char(static_cast<unsigned char>(flat[i]))) ++i;
+            continue;
+        }
+        if (at_word_start && rest.size() > 4 && rest.starts_with("AIza")) {
+            out += "[redacted]";
+            i += 4;
+            while (i < flat.size() && is_token_char(static_cast<unsigned char>(flat[i]))) ++i;
+            continue;
+        }
+        if (at_word_start && rest.size() > 4 && equals_ascii_ci(rest.substr(0, 4), "key=")) {
+            out += "key=[redacted]";
+            i += 4;
+            while (i < flat.size() && !is_value_boundary(static_cast<unsigned char>(flat[i]))) ++i;
+            continue;
+        }
+        if (at_word_start && rest.size() > 8 && equals_ascii_ci(rest.substr(0, 8), "api_key=")) {
+            out += "api_key=[redacted]";
+            i += 8;
+            while (i < flat.size() && !is_value_boundary(static_cast<unsigned char>(flat[i]))) ++i;
+            continue;
+        }
+        out.push_back(flat[i++]);
+    }
+    return truncate_utf8(clean_output(out), 200, "...");
+}
+
+// Extract allowlisted identifier tokens plus a sanitized, secret-redacted message excerpt.
+// 提取白名单标识字段以及经过脱敏和长度限制的错误摘要。
 SafeErrorDetail parse_error_detail(std::string_view body) noexcept {
     if (body.empty() || body.size() > 64 * 1024) return {};
     try {
@@ -60,7 +142,14 @@ SafeErrorDetail parse_error_detail(std::string_view body) noexcept {
             }
             return s;
         };
-        return {read_token("code"), read_token("type"), read_token("status")};
+        std::string excerpt;
+        if (const auto msg = obj.find("message"); msg != obj.end() && msg->is_string()) {
+            excerpt = sanitize_error_excerpt(msg->get_ref<const std::string&>());
+        } else if (&obj != &json) {
+            if (const auto top = json.find("message"); top != json.end() && top->is_string())
+                excerpt = sanitize_error_excerpt(top->get_ref<const std::string&>());
+        }
+        return {read_token("code"), read_token("type"), read_token("status"), std::move(excerpt)};
     } catch (...) {
         return {};
     }
@@ -173,10 +262,11 @@ HttpResponse HttpProvider::exchange(const Turn& turn, TurnBudget& budget, std::s
         break;
     }
 
-    // Never print server error bodies. Map only allowlisted error codes/types.
-    // 服务端的错误响应正文可能包含凭据或文件内容，仅映射白名单错误码或类型。
+    // Map allowlisted error codes/types and append only sanitized, secret-redacted excerpts on 400/404/422/other errors.
+    // 映射白名单错误码或类型，仅在 400/404/422 等错误上附加脱敏后的错误摘要。
     const auto req_suffix = reply.request_id.empty() ? std::string{} : " [request_id=" + reply.request_id + "]";
     const auto detail = reply.status != 200 ? parse_error_detail(reply.body) : SafeErrorDetail{};
+    const auto excerpt_suffix = detail.excerpt.empty() ? std::string{} : ": " + detail.excerpt;
     const auto has_token = [&](std::string_view expected) {
         return detail.code == expected || detail.type == expected || detail.status == expected;
     };
@@ -196,8 +286,9 @@ HttpResponse HttpProvider::exchange(const Turn& turn, TurnBudget& budget, std::s
     if ((reply.status == 400 || reply.status == 422) &&
         (has_token("context_length_exceeded") || has_token("string_above_max_length"))) {
         const auto reason = has_token("context_length_exceeded") ? "context_length_exceeded" : "string_above_max_length";
-        throw std::runtime_error("API request exceeded the model context limit (HTTP " + std::to_string(reply.status) +
-                                 ", " + reason + "). Narrow the question or run /context compact." + req_suffix);
+        throw ContextLengthExceeded("API request exceeded the model context limit (HTTP " + std::to_string(reply.status) +
+                                    ", " + reason + "). Narrow the question or run /context compact." +
+                                    req_suffix);
     }
     if ((reply.status == 400 || reply.status == 404) && has_token("model_not_found"))
         throw std::runtime_error("Model not found or inaccessible (HTTP " + std::to_string(reply.status) +
@@ -208,10 +299,11 @@ HttpResponse HttpProvider::exchange(const Turn& turn, TurnBudget& budget, std::s
     if ((reply.status == 400 || reply.status == 422) && api_ == Api::Responses && profile().base_url != openai_base)
         throw std::runtime_error("Responses API request failed (HTTP " + std::to_string(reply.status) +
                                  "). For a gateway with limited Responses "
-                                 "support, use --provider openai-compatible and MINT_COMPAT_BASE_URL." + req_suffix);
+                                 "support, use --provider openai-compatible and MINT_COMPAT_BASE_URL." +
+                                 req_suffix + excerpt_suffix);
     if (reply.status != 200)
         throw std::runtime_error(std::string(protocol()) + " API request failed (HTTP " +
-                                 std::to_string(reply.status) + ")" + req_suffix);
+                                 std::to_string(reply.status) + ")" + req_suffix + excerpt_suffix);
     // The HTTP limit includes all bytes. Strip only JSON whitespace before buffered decoding.
     // HTTP 上限计入所有字节。解析缓冲响应前只去掉 JSON 允许的尾部空白。
     if (!reply.event_stream) {
