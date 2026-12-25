@@ -3,12 +3,12 @@
 #include "checkpoints/checkpoint_hunks.h"
 #include "workspace/workspace.h"
 #include "support/check.h"
+#include "support/files.h"
 #include "support/temp_dir.h"
 
 #include <algorithm>
 #include <chrono>
 #include <fstream>
-#include <iterator>
 #include <stdexcept>
 
 namespace {
@@ -87,14 +87,10 @@ void merging() {
     test::expect_error([&] { plan_hunk_undo(before, after, {1}, after, {1}); });
 }
 
-#ifndef _WIN32
 void workspace_cases(const std::filesystem::path& root) {
     namespace fs = std::filesystem;
     const auto file = root / "note";
-    const auto bytes = [&] {
-        std::ifstream in(file);
-        return std::string(std::istreambuf_iterator<char>(in), {});
-    };
+    const auto bytes = [&] { return test::read_bytes(file); };
     Workspace workspace(root);
     const auto history = workspace.enable_checkpoints();
     const auto yes = [](std::string_view) { return true; };
@@ -102,7 +98,7 @@ void workspace_cases(const std::filesystem::path& root) {
     const UndoOptions first{{"note"}, false, Ids{1}}, all{{"note"}, false, Ids{}};
     const auto start = [&] {
         history->clear();
-        std::ofstream(file) << "draft\nseparator\nold\n";
+        test::write_file(file, "draft\nseparator\nold\n");
         static_cast<void>(workspace.read_file("note"));
         history->begin_turn();
         workspace.apply({"note", "draft", "first"}, yes);
@@ -151,7 +147,7 @@ void workspace_cases(const std::filesystem::path& root) {
     check(prepared && bytes() == "first\nseparator\nlast\n");
     const auto report = history->undo(1, yes, {}, [&](const UndoProgress& intent) {
         check(!intent.pending.empty());
-        std::ofstream(file, std::ios::app) << "late edit\n";
+        std::ofstream(file, std::ios::app | std::ios::binary) << "late edit\n";
     }, first);
     check(report.find("stopped") != report.npos && bytes() == "first\nseparator\nlast\nlate edit\n");
     check(history->archive().turns.back().files.front().undone.empty());
@@ -160,9 +156,11 @@ void workspace_cases(const std::filesystem::path& root) {
 
     start();
     const auto saved = history->archive();
+#ifndef _WIN32
     fs::permissions(file, fs::perms::owner_all);
     history->undo(1, never, {}, {}, first);
-    std::ofstream(root / "other") << "first\nseparator\nlast\nchanged\n";
+#endif
+    test::write_file(root / "other", "first\nseparator\nlast\nchanged\n");
     fs::rename(root / "other", file);
     history->restore(saved);
     history->undo(1, never, {}, {}, all);
@@ -173,15 +171,12 @@ void workspace_cases(const std::filesystem::path& root) {
     history->undo(2, never, {}, {}, {{"newfile"}, false, Ids{}});
     check(fs::exists(root / "newfile"));
 }
-#endif
 
 } // namespace（匿名命名空间）
 
 int main() {
     large_file();
     merging();
-#ifndef _WIN32
     const mint::test::TempDir temp("hunks");
     workspace_cases(temp.path);
-#endif
 }

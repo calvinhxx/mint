@@ -68,10 +68,13 @@ void EditHistory::begin_turn(EditJournal* journal) {
     active_ = true;
     journal_ = journal;
     incomplete_ = false;
+    rolled_back_ = false;
 }
 
 void EditHistory::approve_command(const std::function<void()>& confirm) {
-    const Operation operation(busy_);
+    // A verification command may be approved inside the batch. File edits remain locked throughout.
+    // 批量合并期间可授权验收命令，文件编辑保持锁定。
+    const Operation operation(verifying_ ? approving_ : busy_);
     if (journal_ && journal_->requires_resume())
         throw std::runtime_error("Resume the session before running a command.");
     if (active_ && history_.back().commands >= CheckpointArchive::max_commands)
@@ -97,6 +100,7 @@ void EditHistory::check_edit(const fs::path& path, const edit_file::Snapshot& be
     if (!active_) throw std::logic_error("Start a checkpoint turn before editing.");
     if (journal_ && journal_->requires_resume()) throw std::runtime_error("Resume the session before editing.");
     if (incomplete_) throw std::runtime_error("A journal entry is unresolved. Stop editing until the next question.");
+    if (rolled_back_) throw std::runtime_error("Merge rolled back. Start a new turn before editing.");
     const auto& turn = history_.back();
     std::size_t bytes = turn.bytes() + before.bytes.size() + size;
     bool added = true;
@@ -112,12 +116,32 @@ void EditHistory::check_edit(const fs::path& path, const edit_file::Snapshot& be
         throw std::runtime_error("Turn exceeds checkpoint capacity. Stop editing until the next question.");
 }
 
+void EditHistory::check_new_edit(const fs::path& path, std::size_t size) const {
+    if (busy_) throw std::logic_error("Checkpoint operation already in progress.");
+    if (!active_) throw std::logic_error("Start a checkpoint turn before editing.");
+    if (journal_ && journal_->requires_resume()) throw std::runtime_error("Resume the session before editing.");
+    if (incomplete_) throw std::runtime_error("A journal entry is unresolved. Stop editing until the next question.");
+    if (rolled_back_) throw std::runtime_error("Merge rolled back. Start a new turn before editing.");
+    const auto& turn = history_.back();
+    for (const auto& file : turn.files) {
+        if (file.path == path)
+            throw std::runtime_error("File already exists in the current checkpoint turn.");
+    }
+    if (turn.bytes() + size > max_bytes || turn.files.size() >= max_files)
+        throw std::runtime_error("Turn exceeds checkpoint capacity. Stop editing until the next question.");
+}
+
 bool EditHistory::commit(const fs::path& path, bool create, edit_file::Snapshot before,
                          std::string after, const std::function<void()>& confirm,
                          const std::function<bool()>& cancelled) {
     const Operation operation(busy_);
     check_edit(path, before, after.size());
     confirm();
+    return publish(path, create, std::move(before), std::move(after), cancelled);
+}
+
+bool EditHistory::publish(const fs::path& path, bool create, edit_file::Snapshot before,
+                          std::string after, const std::function<bool()>& cancelled) {
     auto& turn = history_.back();
     if (turn.files.empty()) turn.files.reserve(max_files);
     auto& files = turn.files;

@@ -10,7 +10,6 @@ mint_add_library(mint_workspace
     editing/checkpoint_recovery.cpp
     editing/checkpoint_undo.cpp
     editing/edit.cpp
-    editing/edit_file.cpp
     editing/edit_history.cpp
     editing/hunk_merge.cpp
     editing/hunk_undo.cpp
@@ -24,8 +23,12 @@ mint_add_library(mint_workspace
 target_include_directories(mint_workspace PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(mint_workspace PUBLIC mint_core mint_checkpoints PRIVATE mint_platform)
 
-if(NOT MINT_HAS_EDIT)
-    target_compile_definitions(mint_workspace PRIVATE MINT_NO_EDIT)
+if(WIN32)
+    target_sources(mint_workspace PRIVATE editing/edit_file_windows.cpp)
+    target_compile_definitions(mint_workspace PRIVATE MINT_SHELL_NAME="Windows PowerShell")
+else()
+    target_sources(mint_workspace PRIVATE editing/edit_file.cpp)
+    target_compile_definitions(mint_workspace PRIVATE MINT_SHELL_NAME="/bin/sh")
 endif()
 
 # Platforms without the spawn operations can still read files and review edits.
@@ -35,8 +38,16 @@ if(MINT_HAS_SHELL)
         process/command.cpp
         process/git_review.cpp
         process/job_store.cpp
-        process/shell_process.cpp
+        process/process_output.cpp
     )
+    if(WIN32)
+        target_sources(mint_workspace PRIVATE process/shell_process_windows.cpp)
+    else()
+        target_sources(mint_workspace PRIVATE process/shell_process.cpp)
+        if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+            target_sources(mint_workspace PRIVATE process/sandbox_linux.cpp)
+        endif()
+    endif()
 else()
     target_sources(mint_workspace PRIVATE process/command_stub.cpp)
     target_compile_definitions(mint_workspace PRIVATE MINT_NO_SHELL)

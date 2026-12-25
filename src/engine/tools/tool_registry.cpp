@@ -187,6 +187,9 @@ ToolResult ToolRegistry::run_validated(const Entry& entry, const std::string& id
         return {.call_id = id, .output = std::move(output), .duration = duration};
     } catch (const Cancelled&) {
         throw;
+    } catch (const PublicationUncertain& error) {
+        return {.call_id = id, .output = error.what(), .failed = true, .duration = elapsed(),
+                .publication_uncertain = true};
     } catch (const CommandFailed& error) {
         return {.call_id = id, .output = error.what(), .failed = true, .duration = elapsed(),
                 .failed_exit_code = error.exit_code};

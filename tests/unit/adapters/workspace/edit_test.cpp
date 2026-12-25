@@ -7,8 +7,13 @@
 #include "support/temp_dir.h"
 
 #include <chrono>
+#include <cstdio>
 #include <iterator>
 #include <stdexcept>
+
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 namespace fs = std::filesystem;
 using namespace mint;
@@ -19,7 +24,6 @@ using mint::test::expect_error;
 using mint::test::read_bytes;
 using mint::test::write_file;
 
-#ifndef _WIN32
 void prepare_publication(const fs::path& root) {
     const auto target = root / "prepared";
     const auto absent = edit_file::read(root, "prepared", true);
@@ -59,7 +63,9 @@ void prepare_publication(const fs::path& root) {
     check(published.bytes == "two" && edit_file::matches_staged(staged, published.identity));
     fs::rename(target, root / "was-prepared");
     write_file(target, published.bytes);
+#ifndef _WIN32
     fs::permissions(target, fs::status(root / "was-prepared").permissions());
+#endif
     fs::last_write_time(target, fs::last_write_time(root / "was-prepared"));
     const auto replaced = edit_file::read(root, "prepared", false);
     check(!edit_file::matches_staged(staged, replaced.identity));
@@ -80,11 +86,10 @@ void prepare_publication(const fs::path& root) {
     });
     check(read_bytes(root / "created-during-prepare") == "user");
 }
-#endif
 
 } // namespace（匿名命名空间）
 
-int main() {
+int main() try {
     check(is_text("\xf0\x9f\x8c", true) && !is_text("\xf0\x9f\x8c"));
     check(!is_text(std::string_view("\xf0\0\0", 3), true) && !is_text("\xed\xa0", true));
     check(!is_text("\xe0\x80", true) && !is_text("\xf4\x90", true));
@@ -103,6 +108,15 @@ int main() {
     write_file(note, "before\n");
     const EditRequest edit{"note", "before", "after"};
     expect_error([&] { workspace.apply(edit, {}); });
+    bool asked = false;
+    expect_error([&] {
+        workspace.apply(edit, [&](const EditApproval& request) {
+            check(!request.create && request.path == "note" && request.preview.find("+after") != request.preview.npos);
+            asked = true;
+            return false;
+        });
+    });
+    check(asked && read_bytes(note) == "before\n");
 
     const auto never = [](std::string_view) -> bool {
         throw std::logic_error("Invalid edits must be rejected before asking");
@@ -116,8 +130,24 @@ int main() {
     check(edit_file::version({}).empty());
     check(!edit_file::matches_staged({}, {}));
 #ifdef _WIN32
-    expect_error([&] { workspace.apply(edit, never); });
-#else
+    for (const auto* name : {"note:alternate", "note.", "note ", "NUL.txt", "src/CON", "src\\..\\other"})
+        expect_error([&] { workspace.apply({name, std::nullopt, "created"}, never); });
+    expect_error([&] { workspace.apply({"NOTE", "before", "after"}, never); });
+
+    // A reader that refuses delete sharing must keep the approved original intact.
+    // 若其他读取者不共享删除权限，批准的编辑也应保留原文件。
+    const auto reader = CreateFileW(note.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                    nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    check(reader != INVALID_HANDLE_VALUE);
+    bool approved = false;
+    expect_error([&] {
+        workspace.apply(edit, [&](std::string_view) {
+            approved = true;
+            return true;
+        });
+    });
+    check(CloseHandle(reader) && approved && read_bytes(note) == "before\n");
+#endif
     prepare_publication(root);
     const auto yes = [](std::string_view) { return true; };
     // An absent target has no durable version. A published file must match a fresh read.
@@ -152,8 +182,8 @@ int main() {
     invalid("", "insert");
     invalid("before", "\x1b[2J");
     invalid("before", "hidden\xe2\x80\xae");
-    invalid("before", std::string(16385, 'a'));
-    invalid("before", std::string(201, '\n'));
+    invalid("before", std::string(65537, 'a'));
+    invalid("before", std::string(801, '\n'));
     write_file(note, "aaa");
     invalid("aa", "b");
     write_file(note, "before\r\nmixed\n");
@@ -167,10 +197,12 @@ int main() {
     fs::create_hard_link(note, root / "hard");
     invalid("before", "after");
     fs::remove(root / "hard");
+#ifndef _WIN32
     fs::create_symlink(note, root / "link");
     fs::create_directory_symlink(temp.path, root / "alias");
     expect_error([&] { workspace.apply({"link", "before", "after"}, never); });
     expect_error([&] { workspace.apply({"alias/outside", std::nullopt, "after"}, never); });
+#endif
 
     // The approval applies only to the exact preview and file identity.
     // 批准只对当前预览和原文件身份有效。
@@ -185,12 +217,23 @@ int main() {
         return true;
     }); });
     check(read_bytes(root / "new") == "someone else's file");
+    // A different directory at the same path cannot inherit approval for a new file.
+    // 即使路径相同，替换后的目录也不能继承原目录的新建文件授权。
+    fs::create_directory(root / "parent");
+    expect_error([&] { workspace.apply({"parent/new", std::nullopt, "mine"}, [&](std::string_view) {
+        fs::rename(root / "parent", root / "former-parent");
+        fs::create_directory(root / "parent");
+        return true;
+    }); });
+    check(!fs::exists(root / "parent/new") && !fs::exists(root / "former-parent/new"));
+#ifndef _WIN32
     expect_error([&] { workspace.apply({"src/new", std::nullopt, "mine"}, [&](std::string_view) {
         fs::rename(root / "src", root / "moved");
         fs::create_directory_symlink(temp.path, root / "src");
         return true;
     }); });
     check(!fs::exists(temp.path / "new") && !fs::exists(root / "moved/new"));
+#endif
 
     // Cancel after staging the temporary file. The original and directory must stay intact.
     // 暂存文件创建后取消，原文件和目录中都不应留下改动。
@@ -209,7 +252,9 @@ int main() {
         check(!entry.path().filename().string().starts_with(".mint-"));
 
     write_file(note, "keep\r\ntext: 你好\r\nlast");
+#ifndef _WIN32
     fs::permissions(note, fs::perms::owner_all);
+#endif
     workspace.apply({"note", "你好\nlast", "hello\nend"}, [&](std::string_view diff) {
         check(diff.find("@@ -2,2 +2,2 @@") != diff.npos);
         check(diff.find("-text: 你好") != diff.npos && diff.find("+text: hello") != diff.npos);
@@ -217,11 +262,15 @@ int main() {
         return true;
     });
     check(read_bytes(note) == "keep\r\ntext: hello\r\nend");
+#ifndef _WIN32
     check(fs::status(note).permissions() == fs::perms::owner_all);
+#endif
     workspace.apply({"新建.txt", std::nullopt, ""}, yes);
     workspace.apply({"新建.txt", "", "🌱\n"}, yes);
-    check(read_bytes(root / "新建.txt") == "🌱\n");
-    check(fs::status(root / "新建.txt").permissions() == (fs::perms::owner_read | fs::perms::owner_write));
+    check(read_bytes(root / u8"新建.txt") == "🌱\n");
+#ifndef _WIN32
+    check(fs::status(root / u8"新建.txt").permissions() == (fs::perms::owner_read | fs::perms::owner_write));
+#endif
 
     // replace_all updates every occurrence with multi-hunk preview and rejects empty old_text.
     // replace_all 批量替换全部匹配并生成多块预览，同时拒绝空 old_text。
@@ -283,5 +332,67 @@ int main() {
     cp_ws.apply({".clang-format", "IndentWidth: 2", "IndentWidth: 4"}, yes);
     check(read_bytes(fmt) == "IndentWidth: 4\n");
     static_cast<void>(history->finish_turn());
+    history->restore(history->archive());
+    history->undo(0, yes);
+    check(read_bytes(fmt) == "IndentWidth: 2\n");
+    // Expanded edit limits accept >16 KiB and >200 lines up to 64 KiB / 800 lines.
+    // 扩展后的编辑上限允许超过 16 KiB / 200 行（最多 64 KiB / 800 行）。
+    std::string big_text;
+    for (int i = 0; i < 250; ++i) big_text += "line-" + std::to_string(i) + "-" + std::string(80, 'x') + "\n";
+    check(big_text.size() > 16384 && big_text.size() < 65536);
+    workspace.apply({"big.txt", std::nullopt, big_text}, yes);
+    check(read_bytes(root / "big.txt") == big_text);
+
+    // create_parents creates missing directories only after approval and integrates with checkpoints.
+    // create_parents 仅在审批通过后创建缺失父目录，并与检查点兼容。
+    expect_error([&] { workspace.apply({"nested/dir/declined.txt", std::nullopt, "no\n", false, true},
+                                       [](std::string_view) { return false; }); });
+    check(!fs::exists(root / "nested"));
+    expect_error([&] { workspace.apply({"nested/.env/secret.txt", std::nullopt, "no\n", false, true}, never); });
+#ifndef _WIN32
+    expect_error([&] { workspace.apply({"alias/sub/escape.txt", std::nullopt, "no\n", false, true}, never); });
 #endif
+    history->begin_turn();
+    check(cp_ws.apply({"nested/dir/created.txt", std::nullopt, "ok\n", false, true}, yes) == "Created file.");
+    check(read_bytes(root / "nested/dir/created.txt") == "ok\n");
+    static_cast<void>(history->finish_turn());
+    static_cast<void>(history->undo(0, yes));
+    check(!fs::exists(root / "nested/dir/created.txt"));
+
+    // delete_file and move_file require approval, enforce safety checks, and report checkpoint notice.
+    // delete_file 与 move_file 需要审批、执行安全校验，并明确提示不计入文件撤销检查点。
+    write_file(root / "del_me.txt", "bye\n");
+    expect_error([&] { cp_ws.delete_file("del_me.txt", [](std::string_view) { return false; }); });
+    check(read_bytes(root / "del_me.txt") == "bye\n");
+    static_cast<void>(cp_ws.read_file("del_me.txt"));
+    write_file(root / "del_me.txt", "changed\n");
+    expect_error([&] { cp_ws.delete_file("del_me.txt", never); });
+    static_cast<void>(cp_ws.read_file("del_me.txt"));
+    const auto del_msg = cp_ws.delete_file("del_me.txt", yes);
+    check(!fs::exists(root / "del_me.txt") && del_msg.find("not tracked in file undo checkpoints") != std::string::npos);
+    expect_error([&] { cp_ws.delete_file(".env", never); });
+    expect_error([&] { cp_ws.delete_file("src", never); });
+#ifndef _WIN32
+    expect_error([&] { cp_ws.delete_file("link", never); });
+#endif
+
+    write_file(root / "src_mv.txt", "payload\n");
+    write_file(root / "taken.txt", "keep\n");
+    expect_error([&] { cp_ws.move_file("src_mv.txt", "src_mv.txt", never); });
+    expect_error([&] { cp_ws.move_file("src_mv.txt", "taken.txt", never); });
+    expect_error([&] { cp_ws.move_file("src_mv.txt", "mv_dir/sub/dst.txt", never, {}, false); });
+    expect_error([&] { cp_ws.move_file("src_mv.txt", "dst_mv.txt", [](std::string_view) { return false; }); });
+    check(fs::exists(root / "src_mv.txt") && !fs::exists(root / "dst_mv.txt"));
+    const auto mv_msg = cp_ws.move_file("src_mv.txt", "mv_dir/sub/dst.txt", yes, {}, true);
+    check(!fs::exists(root / "src_mv.txt") && read_bytes(root / "mv_dir/sub/dst.txt") == "payload\n" &&
+          mv_msg.find("not tracked in file undo checkpoints") != std::string::npos);
+
+    // A verified replacement and its undo must leave no staging or backup files.
+    // 经核验的替换和撤销不应留下暂存文件或备份文件。
+    for (const auto& entry : fs::directory_iterator(root))
+        check(!entry.path().filename().generic_u8string().starts_with(u8".mint-"));
+    return 0;
+} catch (const std::exception& error) {
+    std::fprintf(stderr, "%s\n", error.what());
+    return 1;
 }

@@ -20,16 +20,38 @@ bool directory(const fs::path& file) {
     return fs::is_directory(fs::symlink_status(file, error));
 }
 
-bool contains_line(const fs::path& file, std::string_view expected) {
+bool has_line(const fs::path& file, const auto& matches) {
     std::error_code error;
     if (!regular(file) || fs::file_size(file, error) > 256 * 1024 || error) return false;
     try {
         const auto text = workspace_detail::load_text(file, {});
         workspace_detail::Lines lines{text};
         while (lines.next({}))
-            if (lines.text == expected) return true;
+            if (matches(lines.text)) return true;
     } catch (const std::runtime_error&) {}
     return false;
+}
+
+bool contains_line(const fs::path& file, std::string_view expected) {
+    return has_line(file, [&](std::string_view line) { return line == expected; });
+}
+
+// Use a known configuration only. Never interpolate arbitrary cache entries into shell commands.
+// 仅选择已知配置，绝不将任意缓存条目插入命令。
+std::string build_config(const fs::path& cache) {
+    std::string config;
+    has_line(cache, [&](std::string_view line) {
+        constexpr std::string_view key = "CMAKE_CONFIGURATION_TYPES:STRING=";
+        if (!line.starts_with(key)) return false;
+        const auto choices = ";" + std::string(line.substr(key.size())) + ";";
+        for (const std::string name : {"Release", "Debug", "RelWithDebInfo", "MinSizeRel"}) {
+            if (choices.find(";" + name + ";") == choices.npos) continue;
+            config = name;
+            break;
+        }
+        return true;
+    });
+    return config;
 }
 
 // Only substitute a single safe directory component. Never import a script from project metadata.
@@ -43,14 +65,22 @@ bool safe_component(std::string_view name) {
 
 std::vector<VerificationCheck> Workspace::verification_checks() const {
     const auto& root = root_path();
+    const auto name = shell_name();
+    // PowerShell 7 and /bin/sh support '&&'; only Windows PowerShell 5.1 needs explicit $? chaining.
+    // PowerShell 7 和 /bin/sh 支持 '&&'；仅 Windows PowerShell 5.1 需要显式检查 $?。
+    const bool powershell = name == "Windows PowerShell" || name == "PowerShell 7";
+    const bool windows_powershell = name == "Windows PowerShell";
     std::vector<VerificationCheck> checks;
     if (regular(root / "CMakeLists.txt") && directory(root / "build")) {
         const auto home = "CMAKE_HOME_DIRECTORY:INTERNAL=" + workspace_detail::utf8(root);
         const auto add_build = [&](const std::string& dir) {
-            if (regular(root / dir / "CTestTestfile.cmake") &&
-                contains_line(root / dir / "CMakeCache.txt", home))
-                checks.push_back({dir, "cmake --build " + dir + " && ctest --test-dir " + dir +
-                                      " --no-tests=error --output-on-failure"});
+            const auto cache = root / dir / "CMakeCache.txt";
+            if (!regular(root / dir / "CTestTestfile.cmake") || !contains_line(cache, home)) return;
+            const auto config = powershell ? build_config(cache) : std::string{};
+            const auto chain = windows_powershell ? "; if (!$?) { exit 1 }; " : " && ";
+            checks.push_back({dir, "cmake --build " + dir + (config.empty() ? "" : " --config " + config) + chain +
+                                   "ctest --test-dir " + dir + (config.empty() ? "" : " -C " + config) +
+                                   " --no-tests=error --output-on-failure"});
         };
         add_build("build");
         std::size_t count = 0;
@@ -65,7 +95,7 @@ std::vector<VerificationCheck> Workspace::verification_checks() const {
         contains_line(root / "tox.ini", "[pytest]") ||
         contains_line(root / "pyproject.toml", "[tool.pytest.ini_options]") ||
         contains_line(root / "pyproject.toml", "[tool.pytest]"))
-        checks.push_back({"pytest", "python3 -m pytest -q"});
+        checks.push_back({"pytest", powershell ? "python -m pytest -q" : "python3 -m pytest -q"});
     if (regular(root / "Cargo.toml")) checks.push_back({"cargo", "cargo test"});
     if (regular(root / "go.mod")) checks.push_back({"go", "go test ./..."});
     if (regular(root / "Package.swift")) checks.push_back({"swift", "swift test"});

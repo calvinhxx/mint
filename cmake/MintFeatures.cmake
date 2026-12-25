@@ -1,12 +1,10 @@
 # Share the same build decisions between workspace tools, CLI diagnostics and tests.
 # 工作区工具、命令行诊断和测试共用同一组构建能力判定。
-if(WIN32)
-    set(MINT_HAS_EDIT OFF)
-else()
-    set(MINT_HAS_EDIT ON)
-endif()
+set(MINT_HAS_EDIT ON)
 
-if(CMAKE_SYSTEM_NAME MATCHES "^(Darwin|Linux)$")
+if(WIN32)
+    option(MINT_HAS_SHELL "Enable Windows child processes and PowerShell" ON)
+elseif(CMAKE_SYSTEM_NAME MATCHES "^(Darwin|Linux)$")
     include(CheckCXXSourceCompiles)
     check_cxx_source_compiles("
         #include <spawn.h>

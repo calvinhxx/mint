@@ -42,9 +42,6 @@ WorkspaceCapabilities Workspace::capabilities() noexcept {
 #ifdef MINT_NO_SHELL
     available.shell = false;
 #endif
-#ifdef MINT_NO_EDIT
-    available.edit = false;
-#endif
     return available;
 }
 

@@ -2,6 +2,7 @@
 
 #include "checkpoints/checkpoints.h"
 #include "edit_file.h"
+#include "workspace/edit.h"
 
 #include <deque>
 #include <stdexcept>
@@ -31,6 +32,7 @@ public:
                      const std::function<bool()>& cancelled, const RecordUndo& record,
                      const UndoOptions& options) override;
     void approve_command(const std::function<void()>& confirm);
+    void check_new_edit(const std::filesystem::path& path, std::size_t size) const;
     bool commit(const std::filesystem::path& path, bool create, edit_file::Snapshot before,
                 std::string after, const std::function<void()>& confirm, const std::function<bool()>& cancelled);
 
@@ -72,6 +74,8 @@ private:
         std::vector<std::size_t> select(const std::vector<std::string>& paths) const;
     };
     void check_edit(const std::filesystem::path& path, const edit_file::Snapshot& before, std::size_t size) const;
+    bool publish(const std::filesystem::path& path, bool create, edit_file::Snapshot before,
+                 std::string after, const std::function<bool()>& cancelled);
     std::string undo_hunks(Checkpoint& turn, std::size_t slot, const UndoOptions& options,
                            const std::function<bool(std::string_view)>& approve,
                            const std::function<bool()>& cancelled, const RecordUndo& record);
@@ -86,6 +90,9 @@ private:
     std::size_t next_id_ = 1;
     bool active_ = false;
     bool busy_ = false;
+    bool verifying_ = false;
+    bool approving_ = false;
+    bool rolled_back_ = false;
     bool dirty_ = false;
     EditJournal* journal_ = nullptr;
     bool incomplete_ = false;

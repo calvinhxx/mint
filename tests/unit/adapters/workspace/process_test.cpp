@@ -15,6 +15,7 @@
 #include <thread>
 
 #include <fcntl.h>
+#include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -142,12 +143,24 @@ void directory_swap(const fs::path& root) {
     check(!fs::exists(root / "project/marker") && !fs::exists(root / "moved/marker"), "Stale approval");
 }
 
-void sandbox_policies(const fs::path& root) {
+std::string shell_quote(const std::string& text) {
+    std::string out = "'";
+    for (const char ch : text) {
+        if (ch == '\'') out += "'\\''";
+        else out.push_back(ch);
+    }
+    out.push_back('\'');
+    return out;
+}
+
+void sandbox_policies(const fs::path& root, const fs::path& self_exe) {
     const auto ws_dir = root / "sandbox-ws";
     fs::create_directory(ws_dir);
     const auto outside = root / "sandbox-outside";
+    const fs::path tmp_escape("/tmp/mint-sb-escape-test");
     std::error_code ignored;
     fs::remove(outside, ignored);
+    fs::remove(tmp_escape, ignored);
     const auto info = mint::Workspace::sandbox_info();
     if (!info.available) {
         try {
@@ -166,21 +179,39 @@ void sandbox_policies(const fs::path& root) {
     fs::create_directory(ws_dir / ".agents");
     fs::create_directory(ws_dir / ".claude");
     std::ofstream(ws_dir / "AGENTS.md") << "rules\n";
-    const auto ww = mint::ShellDirectory(ws_dir).run(
-        "touch inside-ww && touch \"$TMPDIR/sb-tmp\" && "
-        "(touch .git/hook 2>/dev/null && printf git-leaked || printf git-blocked) && "
-        "(touch .mint/cfg 2>/dev/null && printf mint-leaked || printf mint-blocked) && "
-        "(touch .agents/a 2>/dev/null && printf agents-leaked || printf agents-blocked) && "
-        "(touch .claude/c 2>/dev/null && printf claude-leaked || printf claude-blocked) && "
-        "(/bin/sh -c 'echo bad >> AGENTS.md' 2>/dev/null && printf md-leaked || printf md-blocked) && "
-        "(touch '" + outside.string() + "' 2>/dev/null && printf leaked || printf blocked)",
-        5s, {}, mint::ShellSandbox::WorkspaceWrite);
-    check(ww.exit_code == 0 &&
-          ww.output == "git-blockedmint-blockedagents-blockedclaude-blockedmd-blockedblocked" &&
-          fs::exists(ws_dir / "inside-ww") && !fs::exists(ws_dir / ".git/hook") &&
-          !fs::exists(ws_dir / ".mint/cfg") && !fs::exists(ws_dir / ".agents/a") &&
-          !fs::exists(ws_dir / ".claude/c") && !fs::exists(outside),
-          "Workspace-write sandbox failed temp write, protected path guard, or write isolation");
+    if (info.backend == "Linux Landlock + seccomp") {
+        // Landlock grants additive write on workspace root, strictly blocking outside writes and IPv4/IPv6 sockets.
+        // Landlock 对工作区根目录采用加法授权，严格阻止越界写入与 IPv4/IPv6 套接字创建。
+        const auto ww = mint::ShellDirectory(ws_dir).run(
+            "touch inside-ww && touch \"$TMPDIR/sb-tmp\" && "
+            "(touch '" + outside.string() + "' 2>/dev/null && printf leaked || printf blocked) && "
+            "(touch '/tmp/mint-sb-escape-test' 2>/dev/null && printf tmp-leaked || printf tmp-blocked)",
+            5s, {}, mint::ShellSandbox::WorkspaceWrite);
+        const bool escaped_tmp = fs::exists(tmp_escape);
+        fs::remove(tmp_escape, ignored);
+        check(ww.exit_code == 0 && ww.output == "blockedtmp-blocked" &&
+              fs::exists(ws_dir / "inside-ww") && !fs::exists(outside) && !escaped_tmp,
+              "Landlock workspace-write sandbox failed temp write or write isolation");
+        const auto net = mint::ShellDirectory(ws_dir).run(
+            shell_quote(self_exe.string()) + " --probe-socket", 5s, {}, mint::ShellSandbox::WorkspaceWrite);
+        check(net.exit_code == 0, "Landlock + seccomp sandbox failed to block IPv4/IPv6 sockets");
+    } else {
+        const auto ww = mint::ShellDirectory(ws_dir).run(
+            "touch inside-ww && touch \"$TMPDIR/sb-tmp\" && "
+            "(touch .git/hook 2>/dev/null && printf git-leaked || printf git-blocked) && "
+            "(touch .mint/cfg 2>/dev/null && printf mint-leaked || printf mint-blocked) && "
+            "(touch .agents/a 2>/dev/null && printf agents-leaked || printf agents-blocked) && "
+            "(touch .claude/c 2>/dev/null && printf claude-leaked || printf claude-blocked) && "
+            "(/bin/sh -c 'echo bad >> AGENTS.md' 2>/dev/null && printf md-leaked || printf md-blocked) && "
+            "(touch '" + outside.string() + "' 2>/dev/null && printf leaked || printf blocked)",
+            5s, {}, mint::ShellSandbox::WorkspaceWrite);
+        check(ww.exit_code == 0 &&
+              ww.output == "git-blockedmint-blockedagents-blockedclaude-blockedmd-blockedblocked" &&
+              fs::exists(ws_dir / "inside-ww") && !fs::exists(ws_dir / ".git/hook") &&
+              !fs::exists(ws_dir / ".mint/cfg") && !fs::exists(ws_dir / ".agents/a") &&
+              !fs::exists(ws_dir / ".claude/c") && !fs::exists(outside),
+              "Workspace-write sandbox failed temp write, protected path guard, or write isolation");
+    }
 
     // Verify run_hook handles large bidirectional payloads without pipe deadlock.
     // 验证 run_hook 处理双向大数据量时不会发生管道死锁。
@@ -250,6 +281,9 @@ void spill_storage(const fs::path& root) {
 
     const std::string marker = "MIDDLE_SPILL_MARKER_12345";
     std::ofstream(dir / "big.txt") << std::string(6000, 'A') << marker << std::string(6000, 'B');
+    const auto local = ws.run_command("/bin/cat big.txt", 5, yes, {}, mint::ShellSandbox::Off,
+                                      mint::CommandOrigin::Terminal);
+    check(local.find("spill_id") == local.npos);
     const auto report = ws.run_command("/bin/cat big.txt", 5, yes);
     check(report.find("spill_id=spill-1") != std::string::npos, "Missing spill ID in truncated header");
     check(report.find("[output truncated]") != std::string::npos, "Missing truncation marker");
@@ -368,9 +402,64 @@ void background_jobs(const fs::path& root) {
     check(!fs::exists(marker), "Background job outlived Workspace destruction");
 }
 
+void expanded_commands(const fs::path& root) {
+    const auto ws_dir = root / "cmd-ws";
+    fs::create_directories(ws_dir / "sub");
+    mint::Workspace ws(ws_dir);
+    const auto yes = [](std::string_view) { return true; };
+
+    // Multi-line command with tab, >1024 B command, timeout up to 600s, cwd subdir, and live output callback.
+    // 验证多行含制表符命令、超 1024 字节命令、600 秒超时、cwd 子目录及实时输出回调。
+    std::string streamed;
+    const auto multi = ws.run_command("printf 'one\\t'\nprintf 'two'\n", 300, yes, {},
+                                      mint::ShellSandbox::Off, mint::CommandOrigin::Model, {},
+                                      [&](std::string_view chunk) { streamed.append(chunk); });
+    check(multi.find("one\ttwo") != std::string::npos && streamed == "one\ttwo",
+          "Multi-line command or on_output streaming failed");
+
+    const std::string long_cmd = "printf ok #" + std::string(2048, 'a');
+    check(ws.run_command(long_cmd, 5, yes).find("ok") != std::string::npos,
+          "Command over 1024 bytes should now succeed");
+
+    const auto in_sub = ws.run_command("pwd -P", 5, yes, {}, mint::ShellSandbox::Off,
+                                       mint::CommandOrigin::Model, "sub");
+    check(in_sub.find((ws_dir / "sub").string()) != std::string::npos,
+          "Command did not run inside requested cwd subdirectory");
+
+    // Verify rejected commands and invalid cwd/timeouts.
+    // 验证非法命令、非法 cwd 与超范围超时均被拒绝。
+    for (const auto& bad : {std::string{}, std::string("a\rb"), std::string("a\x1b[31mb"),
+                            std::string(16385, 'x'), std::string("a\0b", 3)}) {
+        bool rejected = false;
+        try { mint::Workspace::validate_command(bad); } catch (const std::runtime_error&) { rejected = true; }
+        check(rejected, "Invalid command should be rejected");
+    }
+    for (const auto* bad_cwd : {"..", "/tmp", "missing"}) {
+        bool rejected = false;
+        try { static_cast<void>(ws.run_command("pwd", 5, yes, {}, mint::ShellSandbox::Off, mint::CommandOrigin::Model, bad_cwd)); }
+        catch (const std::runtime_error&) { rejected = true; }
+        check(rejected, "Invalid cwd should be rejected");
+    }
+    bool bad_timeout = false;
+    try { static_cast<void>(ws.run_command("pwd", 601, yes)); } catch (const std::runtime_error&) { bad_timeout = true; }
+    check(bad_timeout, "Timeout > 600s should be rejected");
+}
+
 } // namespace（匿名命名空间）
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "--probe-socket") {
+        // Probe IPv4/IPv6 socket creation inside the active sandbox.
+        // 在当前沙箱内探测 IPv4/IPv6 套接字创建是否被拦截。
+        const int fd4 = ::socket(AF_INET, SOCK_STREAM, 0);
+        const int err4 = fd4 < 0 ? errno : 0;
+        if (fd4 >= 0) ::close(fd4);
+        const int fd6 = ::socket(AF_INET6, SOCK_STREAM, 0);
+        const int err6 = fd6 < 0 ? errno : 0;
+        if (fd6 >= 0) ::close(fd6);
+        return (fd4 < 0 && err4 == EACCES && fd6 < 0 && (err6 == EACCES || err6 == EAFNOSUPPORT)) ? 0 : 1;
+    }
+    const auto self_exe = fs::canonical(argv[0]);
     const mint::test::TempDir fixture("process");
     const auto root = fs::canonical(fixture.path);
     const auto cwd = fs::current_path();
@@ -382,9 +471,10 @@ int main() {
     isolation(root);
     edited_script(root);
     directory_swap(root);
-    sandbox_policies(root);
+    sandbox_policies(root, self_exe);
     git_review_readonly(root);
     spill_storage(root);
+    expanded_commands(root);
     job_slot_during_approval(root);
     background_jobs(root);
     closed_standard_streams(root);

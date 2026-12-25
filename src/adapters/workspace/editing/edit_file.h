@@ -18,6 +18,8 @@ Snapshot read(const std::filesystem::path& root, const std::filesystem::path& re
 bool synced(const std::shared_ptr<const Identity>& identity);
 bool same_target(const Snapshot& left, const Snapshot& right);
 bool same_version(const Snapshot& left, const Snapshot& right);
+bool same_absence(const Snapshot& left, const Snapshot& right);
+bool same_name(const std::filesystem::path& left, const std::filesystem::path& right);
 // A persisted version must be nonempty and checked alongside the path and exact bytes.
 // 持久化版本必须非空，且需同时核对路径和完整文件内容。
 std::string version(const std::shared_ptr<const Identity>& identity);

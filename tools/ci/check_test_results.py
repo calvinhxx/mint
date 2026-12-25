@@ -34,11 +34,12 @@ PTY = {"edit_cli", "checkpoint_cli", "checkpoint_resume", "checkpoint_crash", "t
 
 def expected(profile, platform):
     names = BASE.copy()
-    if platform != "win32" and profile != "no-shell":
+    if profile != "no-shell":
         names.update({"process", "pipe"})
         if profile != "core":
-            names.update({"stdio_process", "shell_cli", "verification_cli", "task_execution", "review_cli", "spill_jobs_cli",
-                          "hooks_cli", "mcp_cli", "lsp_cli"})
+            names.update({"stdio_process", "mcp_cli", "lsp_cli"})
+            names.update({"windows_shell"} if platform == "win32" else {
+                "shell_cli", "verification_cli", "task_execution", "review_cli", "spill_jobs_cli", "hooks_cli"})
     if profile != "core":
         names.update(CLI)
         names.update({"windows_console"} if platform == "win32" else PTY)

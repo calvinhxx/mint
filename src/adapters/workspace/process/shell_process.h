@@ -13,8 +13,12 @@
 #include <vector>
 
 namespace mint {
+namespace platform { class WindowsProcess; }
 
 struct ProcessResult {
+    static constexpr std::size_t preview_bytes = 8192;
+    void capture(std::string_view bytes, std::size_t limit, bool prefix_only);
+    void finish_preview();
     int exit_code = 0;
     int signal = 0;
     bool timed_out = false;
@@ -29,14 +33,18 @@ struct ProcessResult {
 // 持有会话级后台进程组及其非阻塞输出管道。
 class BackgroundProcess {
 public:
+#ifdef _WIN32
+    explicit BackgroundProcess(std::unique_ptr<platform::WindowsProcess> process);
+#else
     BackgroundProcess(int pid, int read_fd, std::filesystem::path scratch_dir = {}) noexcept;
+#endif
     BackgroundProcess(const BackgroundProcess&) = delete;
     BackgroundProcess& operator=(const BackgroundProcess&) = delete;
     ~BackgroundProcess();
 
     void poll();
     bool stop();
-    bool running() const noexcept { return pid_ > 0; }
+    bool running() const noexcept;
     int exit_code() const noexcept { return exit_code_; }
     int signal() const noexcept { return signal_; }
     bool truncated() const noexcept;
@@ -45,12 +53,18 @@ public:
 private:
     void read_loop() noexcept;
     void finish_reader() noexcept;
+    void append(std::string_view bytes);
+    static constexpr std::size_t output_limit = 256 * 1024;
+#ifdef _WIN32
+    std::unique_ptr<platform::WindowsProcess> process_;
+#else
     void drain();
     void close_pipe() noexcept;
 
     int pid_ = -1;
     int read_fd_ = -1;
     std::filesystem::path scratch_dir_;
+#endif
     int exit_code_ = 0;
     int signal_ = 0;
     mutable std::mutex output_mutex_;
@@ -72,7 +86,9 @@ public:
 
     ProcessResult run(const std::string& command, std::chrono::milliseconds timeout,
                       const std::function<bool()>& cancelled = {},
-                      ShellSandbox sandbox = ShellSandbox::Off) const;
+                      ShellSandbox sandbox = ShellSandbox::Off,
+                      const std::filesystem::path& cwd = {},
+                      const std::function<void(std::string_view)>& on_output = {}) const;
     std::unique_ptr<BackgroundProcess> spawn_background(const std::string& command,
                                                         ShellSandbox sandbox = ShellSandbox::Off) const;
     ProcessResult run_git(const std::vector<std::string>& args, std::chrono::milliseconds timeout,
@@ -83,7 +99,12 @@ public:
 private:
     void verify_directory() const;
     std::filesystem::path root_;
+#ifdef _WIN32
+    struct Directory;
+    std::unique_ptr<Directory> directory_;
+#else
     int fd_;
+#endif
 };
 
 } // namespace mint（命名空间结束）

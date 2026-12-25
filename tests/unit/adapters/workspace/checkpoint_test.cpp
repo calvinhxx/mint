@@ -4,6 +4,7 @@
 #include "support/files.h"
 #include "support/temp_dir.h"
 
+#include <cstdio>
 #include <stdexcept>
 
 namespace fs = std::filesystem;
@@ -17,7 +18,6 @@ using mint::test::write_file;
 constexpr auto yes = [](std::string_view) { return true; };
 constexpr auto never = [](std::string_view) -> bool { throw std::logic_error("Unexpected approval"); };
 
-#ifndef _WIN32
 void conflicts(const fs::path& root) {
     const auto file = root / "work/note";
     const auto other = root / "unrelated";
@@ -44,9 +44,11 @@ void conflicts(const fs::path& root) {
     write_file(file, "edited");
     conflict();
     check(read_bytes(file) == "edited" && read_bytes(root / "old") == "edited");
+#ifndef _WIN32
     stage();
     fs::permissions(file, fs::perms::owner_all);
     conflict();
+#endif
     stage();
     fs::create_hard_link(file, root / "hard");
     conflict();
@@ -54,6 +56,7 @@ void conflicts(const fs::path& root) {
     stage();
     fs::remove(file);
     conflict();
+#ifndef _WIN32
     fs::create_symlink(other, file);
     conflict();
     fs::remove(file);
@@ -62,6 +65,66 @@ void conflicts(const fs::path& root) {
     fs::create_directory_symlink(root / "moved", file.parent_path());
     conflict();
     check(read_bytes(root / "moved/note") == "edited");
+#endif
+}
+
+// Keep only the durable intent to model a restart between publication and its receipt.
+// 只保留持久化的写入意图，模拟发布后、记录回执前进程重启。
+struct InterruptedJournal final : EditJournal {
+    InterruptedTurn turn;
+    bool published = false;
+    void prepare(const ArchivedEdit& edit, std::size_t slot, std::size_t commands) override {
+        check(slot == 0 && commands == 0 && turn.pending.path.empty());
+        turn.pending = edit;
+    }
+    void applied(std::string version) override {
+        published = !version.empty() && version != turn.pending.version;
+        throw std::runtime_error("Simulated lost publication receipt");
+    }
+};
+
+void recover_publication(const fs::path& root, bool create, bool replaced) {
+    fs::create_directory(root);
+    const auto file = root / u8"中文 空格.txt";
+    const std::string before = "draft\r\n第二行\r\n", after = "edited\r\n第二行\r\n";
+    if (!create) write_file(file, before);
+    InterruptedJournal journal;
+    {
+        Workspace workspace(root);
+        const auto history = workspace.enable_checkpoints();
+        history->begin_turn(&journal);
+        if (create) workspace.apply({"中文 空格.txt", std::nullopt, after}, yes);
+        else workspace.apply({"中文 空格.txt", "draft", "edited"}, yes);
+    }
+    check(journal.published && read_bytes(file) == after && journal.turn.pending.path == "中文 空格.txt");
+    if (replaced) {
+        fs::rename(file, root / "previous");
+        write_file(file, after);
+    }
+
+    const auto history = Workspace(root).enable_checkpoints();
+    const auto archived = history->recover({}, journal.turn);
+    history->restore(archived);
+    check(!history->empty() && history->diff().find("中文 空格.txt") != std::string::npos);
+    if (replaced) {
+        test::expect_error([&] { history->undo(0, never); });
+        check(read_bytes(file) == after);
+        return;
+    }
+    check(history->undo(0, [](std::string_view) { return false; }).starts_with("Undo declined"));
+    check(read_bytes(file) == after);
+
+    // Lose the undo receipt too. A fresh process must retire the operation without replaying it.
+    // 同样丢失撤销回执。新进程应核销已完成的操作，不能再次执行。
+    UndoProgress pending;
+    history->undo(0, yes, {}, [&](const UndoProgress& progress) {
+        if (progress.pending.empty()) throw std::runtime_error("Simulated lost undo receipt");
+        pending = progress;
+    });
+    check(!pending.pending.empty());
+    const auto resumed = Workspace(root).enable_checkpoints();
+    resumed->restore(resumed->recover_undo(archived, pending));
+    check(resumed->empty() && (create ? !fs::exists(file) : read_bytes(file) == before));
 }
 
 void intervening_changes(const fs::path& root) {
@@ -256,11 +319,10 @@ void limits(const fs::path& root) {
     check(!fs::exists(root / "overflow") && !fs::exists(root / "y1") && fs::exists(root / "x1"));
     check(history->list().starts_with("No checkpoints"));
 }
-#endif
 
 } // namespace（匿名命名空间）
 
-int main() {
+int main() try {
     const mint::test::TempDir temp("checkpoints");
     mint::Workspace workspace(temp.path);
     const auto history = workspace.enable_checkpoints();
@@ -268,8 +330,11 @@ int main() {
     check(history->finish_turn().empty());
     check(history->diff().starts_with("No checkpoints"));
     check(history->undo(0, never).starts_with("No checkpoints"));
-#ifndef _WIN32
     conflicts(temp.path);
+    recover_publication(temp.path / "edit", false, false);
+    recover_publication(temp.path / "create", true, false);
+    recover_publication(temp.path / "replace-edit", false, true);
+    recover_publication(temp.path / "replace-create", true, true);
     intervening_changes(temp.path);
     fs::create_directory(temp.path / "independent");
     independent_paths(temp.path / "independent");
@@ -277,5 +342,8 @@ int main() {
     interruption(temp.path);
     progress_failure(temp.path);
     limits(temp.path);
-#endif
+    return 0;
+} catch (const std::exception& error) {
+    std::fprintf(stderr, "%s\n", error.what());
+    return 1;
 }

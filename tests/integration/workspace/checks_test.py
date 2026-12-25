@@ -34,6 +34,15 @@ def check(mint):
         found = preview()
         assert "cmake --build build/debug" in found and "--no-tests=error" in found, found
         assert "wrong" not in found and "linked" not in found and "unexpected" not in found, found
+        if os.name == "nt":
+            assert "&&" not in found and "if (!$?) { exit 1 }" in found
+            cache = root / "build" / "debug" / "CMakeCache.txt"
+            with cache.open("a", encoding="utf-8") as f:
+                f.write("CMAKE_CONFIGURATION_TYPES:STRING=Debug;Release;Write-Output unexpected\n")
+            found = preview()
+            assert "--config Release" in found and "-C Release" in found and "unexpected" not in found
+        else:
+            assert " && ctest" in found
         (root / "pyproject.toml").write_text("[tool.pytest.ini_options]\n")
         (root / "Cargo.toml").touch()
         (root / "go.mod").touch()

@@ -2,6 +2,7 @@
 #include "core/cancellation.h"
 #include "core/text.h"
 #include "shell_process.h"
+#include "files/paths.h"
 
 #include <chrono>
 #include <stdexcept>
@@ -19,13 +20,14 @@ std::filesystem::path Workspace::create_worktree(std::string_view name, const st
     if (prefix.timed_out || prefix.exit_code != 0 || prefix.signal || prefix.truncated ||
         prefix.output.find_first_not_of("\r\n") != prefix.output.npos)
         throw std::runtime_error("Start --worktree from a Git project root.");
-    const auto target = root_path().parent_path() / (root_path().filename().string() + "-mint-" + std::string(name));
+    auto target = root_path();
+    target += "-mint-" + std::string(name);
     if (std::filesystem::symlink_status(target).type() != std::filesystem::file_type::not_found)
         throw std::runtime_error("Worktree path already exists. Use --cwd to reuse it.");
     // Never force an existing branch, copy uncommitted edits or remove user files on failure.
     // 不强制重置已有分支，不复制未提交的编辑，也不在失败时删除用户文件。
     const auto result = directory.run_git({"-c", "core.hooksPath=/dev/null", "worktree", "add", "--no-track",
-                                           "-b", "mint/" + std::string(name), target.string(), "HEAD"},
+                                           "-b", "mint/" + std::string(name), workspace_detail::utf8(target), "HEAD"},
                                           60s, 4096, cancelled);
     if (result.timed_out || result.signal || result.exit_code)
         throw std::runtime_error("Could not create a new worktree. Check git worktree list and the branch name.\n" +

@@ -15,6 +15,7 @@ struct EditRequest {
     std::optional<std::string_view> old_text;
     std::string_view new_text;
     bool replace_all = false;
+    bool create_parents = false;
 };
 
 struct EditHunk {

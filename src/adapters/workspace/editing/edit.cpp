@@ -6,6 +6,7 @@
 #include "core/cancellation.h"
 #include "core/hash.h"
 #include "core/text.h"
+#include "core/tool.h"
 
 #include <algorithm>
 #include <stdexcept>
@@ -13,10 +14,30 @@
 #include <vector>
 
 namespace mint {
+namespace fs = std::filesystem;
 namespace {
 
-constexpr std::size_t max_fragment = 16 * 1024;
+constexpr std::size_t max_fragment = 64 * 1024;
+constexpr std::size_t max_preview_lines = 800;
+constexpr std::size_t max_changed_lines = 1200;
 constexpr std::size_t max_replacements = 500;
+
+bool validate_line_endings(std::string_view source) {
+    const bool crlf = source.find('\r') != source.npos;
+    if (crlf) {
+        for (std::size_t i = 0; i < source.size(); ++i) {
+            if ((source[i] == '\r' && !source.substr(i).starts_with("\r\n")) ||
+                (source[i] == '\n' && (!i || source[i - 1] != '\r')))
+                throw std::runtime_error("Mixed or unsupported line endings");
+        }
+    }
+    return crlf;
+}
+
+void validate_edit_path(const std::string& name) {
+    if (name.size() > 1024 || name.find('\t') != name.npos || name.ends_with('/') || name.ends_with("/."))
+        throw std::runtime_error("Invalid edit path");
+}
 
 // Keep line endings consistent with files whose lines all use CRLF.
 // 对统一使用 CRLF 的文件，替换文本沿用原来的换行格式。
@@ -36,6 +57,22 @@ std::string line_endings(std::string_view text, bool crlf) {
 std::size_t line_count(std::string_view text) {
     const auto breaks = std::count(text.begin(), text.end(), '\n');
     return static_cast<std::size_t>(breaks) + (!text.empty() && !text.ends_with('\n'));
+}
+
+std::size_t count_changed_lines(std::string_view preview) {
+    std::size_t changed = 0;
+    std::size_t pos = 0;
+    while (pos < preview.size()) {
+        const auto nl = preview.find('\n', pos);
+        const auto line = preview.substr(pos, nl == preview.npos ? preview.size() - pos : nl - pos);
+        if ((line.starts_with('+') && !line.starts_with("+++ ")) ||
+            (line.starts_with('-') && !line.starts_with("--- "))) {
+            ++changed;
+        }
+        if (nl == preview.npos) break;
+        pos = nl + 1;
+    }
+    return changed;
 }
 
 void append_lines(std::string& diff, std::string_view text, char marker) {
@@ -65,25 +102,80 @@ std::pair<std::size_t, std::size_t> affected_span(std::string_view original, std
     return {start, end};
 }
 
+// Verify every existing parent component is a real directory (not a symlink or file).
+// 校验所有已存在的父目录分量都是真实目录（而非符号链接或普通文件）。
+bool parent_exists_and_safe(const fs::path& root, const fs::path& relative) {
+    fs::path current = root;
+    bool all_exist = true;
+    for (const auto& part : relative.parent_path()) {
+        if (part.empty() || part == ".") continue;
+        current /= part;
+        std::error_code ec;
+        const auto status = fs::symlink_status(current, ec);
+        if (ec || status.type() == fs::file_type::not_found) {
+            all_exist = false;
+            continue;
+        }
+        if (fs::is_symlink(status))
+            throw std::runtime_error("Symbolic links are not allowed");
+        if (!fs::is_directory(status))
+            throw std::runtime_error("Parent path is not a directory");
+    }
+    return all_exist;
+}
+
+void remove_empty_dirs(const std::vector<fs::path>& created) noexcept {
+    for (auto it = created.rbegin(); it != created.rend(); ++it) {
+        std::error_code ec;
+        fs::remove(*it, ec);
+    }
+}
+
+// Create missing parent directories component-by-component after approval without following symlinks.
+// 审批通过后逐级创建缺失的父目录，全程禁止跟随符号链接。
+std::vector<fs::path> create_missing_parents(const fs::path& root, const fs::path& relative,
+                                             const std::function<bool()>& cancelled) {
+    std::vector<fs::path> created;
+    fs::path current = root;
+    try {
+        for (const auto& part : relative.parent_path()) {
+            check_cancelled(cancelled);
+            if (part.empty() || part == ".") continue;
+            if (part == ".." || part.has_root_path())
+                throw std::runtime_error("Parent and hidden paths are not allowed");
+            if (part.native().front() == '.' &&
+                !workspace_detail::allowed_dot_component(workspace_detail::utf8(part), false))
+                throw std::runtime_error("Parent and hidden paths are not allowed");
+            current /= part;
+            const auto status = fs::symlink_status(current);
+            if (status.type() == fs::file_type::not_found) {
+                fs::create_directory(current);
+                created.push_back(current);
+            } else if (fs::is_symlink(status)) {
+                throw std::runtime_error("Symbolic links are not allowed");
+            } else if (!fs::is_directory(status)) {
+                throw std::runtime_error("Parent path is not a directory");
+            }
+        }
+    } catch (...) {
+        remove_empty_dirs(created);
+        throw;
+    }
+    return created;
+}
+
 } // namespace（匿名命名空间）
 
 EditPlan plan_edit(const EditRequest& request, std::string_view original) {
     const bool create = !request.old_text;
     if (request.new_text.size() > max_fragment || request.old_text.value_or("").size() > max_fragment)
-        throw std::runtime_error("Use an edit of at most 16 KiB per fragment.");
+        throw std::runtime_error("Use an edit of at most 64 KiB per fragment.");
     if (create && !original.empty()) throw std::runtime_error("File already exists");
     if (!is_text(request.path) || request.path.find_first_of("\t\r\n") != request.path.npos ||
         !is_text(original) || !is_text(request.new_text) || !is_text(request.old_text.value_or("")))
         throw std::runtime_error("Edits require a visible path and UTF-8 text.");
     const auto source = original.empty() ? request.new_text : original;
-    const bool crlf = source.find('\r') != source.npos;
-    if (crlf) {
-        for (std::size_t i = 0; i < source.size(); ++i) {
-            if ((source[i] == '\r' && !source.substr(i).starts_with("\r\n")) ||
-                (source[i] == '\n' && (!i || source[i - 1] != '\r')))
-                throw std::runtime_error("Mixed or unsupported line endings");
-        }
-    }
+    const bool crlf = validate_line_endings(source);
     const auto old_text = line_endings(request.old_text.value_or(""), crlf);
     const auto new_text = line_endings(request.new_text, crlf);
     if (!create && old_text == new_text) throw std::runtime_error("Edit would make no change");
@@ -148,8 +240,8 @@ EditPlan plan_edit(const EditRequest& request, std::string_view original) {
             total_lines_after += la;
             if (total_before > max_fragment || total_after > max_fragment)
                 throw std::runtime_error("Preview too large. Request a smaller change.");
-            if (total_lines_before > 200 || total_lines_after > 200)
-                throw std::runtime_error("Preview exceeds 200 lines. Request a smaller change.");
+            if (total_lines_before > max_preview_lines || total_lines_after > max_preview_lines)
+                throw std::runtime_error("Preview exceeds 800 lines. Request a smaller change.");
             if (unsafe_display(before) || unsafe_display(after))
                 throw std::runtime_error("Control characters prevent a reliable preview.");
 
@@ -189,8 +281,8 @@ EditPlan plan_edit(const EditRequest& request, std::string_view original) {
     const auto line = 1 + line_count(original.substr(0, start));
     const auto lines_before = line_count(before);
     const auto lines_after = line_count(after);
-    if (lines_before > 200 || lines_after > 200)
-        throw std::runtime_error("Preview exceeds 200 lines. Request a smaller change.");
+    if (lines_before > max_preview_lines || lines_after > max_preview_lines)
+        throw std::runtime_error("Preview exceeds 800 lines. Request a smaller change.");
     if (unsafe_display(request.path) || unsafe_display(before) || unsafe_display(after))
         throw std::runtime_error("Control characters prevent a reliable preview.");
     plan.preview = "--- " + (create ? std::string("/dev/null") : "a/" + request.path) +
@@ -204,20 +296,12 @@ EditPlan plan_edit(const EditRequest& request, std::string_view original) {
 
 EditPlan plan_multi_edit(const MultiEditRequest& request, std::string_view original) {
     constexpr std::size_t max_hunks = 32;
-    constexpr std::size_t max_changed_lines = 400;
     if (request.edits.empty() || request.edits.size() > max_hunks)
         throw std::runtime_error("Expected between 1 and 32 edits.");
     if (!is_text(request.path) || request.path.find_first_of("\t\r\n") != request.path.npos ||
         unsafe_display(request.path) || !is_text(original))
         throw std::runtime_error("Edits require a visible path and UTF-8 text.");
-    const bool crlf = original.find('\r') != original.npos;
-    if (crlf) {
-        for (std::size_t i = 0; i < original.size(); ++i) {
-            if ((original[i] == '\r' && !original.substr(i).starts_with("\r\n")) ||
-                (original[i] == '\n' && (!i || original[i - 1] != '\r')))
-                throw std::runtime_error("Mixed or unsupported line endings");
-        }
-    }
+    const bool crlf = validate_line_endings(original);
 
     std::string current(original);
     std::size_t total_replacements = 0;
@@ -225,7 +309,7 @@ EditPlan plan_multi_edit(const MultiEditRequest& request, std::string_view origi
         const auto& hunk = request.edits[i];
         const auto idx = std::to_string(i + 1);
         if (hunk.old_text.size() > max_fragment || hunk.new_text.size() > max_fragment)
-            throw std::runtime_error("Edit hunk " + idx + " exceeds 16 KiB per fragment.");
+            throw std::runtime_error("Edit hunk " + idx + " exceeds 64 KiB per fragment.");
         if (!is_text(hunk.old_text) || !is_text(hunk.new_text))
             throw std::runtime_error("Edit hunk " + idx + " requires UTF-8 text.");
         if (hunk.old_text.empty())
@@ -273,20 +357,8 @@ EditPlan plan_multi_edit(const MultiEditRequest& request, std::string_view origi
         plan.preview.find("[diff truncated]") != plan.preview.npos ||
         plan.preview.find("[invalid diff path]") != plan.preview.npos)
         throw std::runtime_error("Preview too large or contains unsupported control characters.");
-    std::size_t changed_lines = 0;
-    std::size_t pos = 0;
-    while (pos < plan.preview.size()) {
-        const auto nl = plan.preview.find('\n', pos);
-        const auto line = std::string_view(plan.preview).substr(pos, nl == plan.preview.npos ? plan.preview.size() - pos : nl - pos);
-        if ((line.starts_with('+') && !line.starts_with("+++ ")) ||
-            (line.starts_with('-') && !line.starts_with("--- "))) {
-            ++changed_lines;
-        }
-        if (nl == plan.preview.npos) break;
-        pos = nl + 1;
-    }
-    if (changed_lines > max_changed_lines)
-        throw std::runtime_error("Preview exceeds 400 changed lines. Request a smaller change.");
+    if (count_changed_lines(plan.preview) > max_changed_lines)
+        throw std::runtime_error("Preview exceeds 1200 changed lines. Request a smaller change.");
     plan.contents = std::move(current);
     plan.replacements = total_replacements;
     return plan;
@@ -295,10 +367,8 @@ EditPlan plan_multi_edit(const MultiEditRequest& request, std::string_view origi
 std::string Workspace::apply_edits(const MultiEditRequest& request, const ApproveEdit& approve,
                                    const std::function<bool()>& cancelled) const {
     if (!approve) throw std::runtime_error("Editing requires approval.");
-    const auto& name = request.path;
-    if (name.size() > 1024 || name.find('\t') != name.npos || name.ends_with('/') || name.ends_with("/."))
-        throw std::runtime_error("Invalid edit path");
-    const auto path = resolve(name, cancelled).lexically_relative(root_path());
+    validate_edit_path(request.path);
+    const auto path = resolve(request.path, cancelled).lexically_relative(root_path());
     auto snapshot = edit_file::read(root_path(), path, false);
     if (!workspace_detail::valid_file_text(snapshot.bytes, cancelled)) throw std::runtime_error("Expected UTF-8 text");
     // Reject edits when the file changed on disk after the model last read it.
@@ -324,7 +394,7 @@ std::string Workspace::apply_edits(const MultiEditRequest& request, const Approv
         synced = edit_file::synced(edit_file::commit(root_path(), path, snapshot, plan.contents, cancelled));
     }
     record_read_hash(path, next_hash);
-    if (!synced) return "File changed, but publication could not be verified or synced. Do not retry.";
+    if (!synced) throw PublicationUncertain{};
     return "Applied " + std::to_string(replacements) +
            (replacements == 1 ? " replacement across " : " replacements across ") +
            std::to_string(request.edits.size()) +
@@ -334,13 +404,42 @@ std::string Workspace::apply_edits(const MultiEditRequest& request, const Approv
 std::string Workspace::apply(const EditRequest& request, const ApproveEdit& approve,
                              const std::function<bool()>& cancelled) const {
     if (!approve) throw std::runtime_error("Editing requires approval.");
-    const auto& name = request.path;
-    if (name.size() > 1024 || name.find('\t') != name.npos || name.ends_with('/') || name.ends_with("/."))
-        throw std::runtime_error("Invalid edit path");
-    const auto path = resolve(name, cancelled).lexically_relative(root_path());
+    validate_edit_path(request.path);
+    const auto path = resolve(request.path, cancelled).lexically_relative(root_path());
     if (!is_text(request.new_text) || (request.old_text && !is_text(*request.old_text)))
         throw std::runtime_error("Edits require UTF-8 text");
     const bool create = !request.old_text;
+
+    if (create && request.create_parents && !parent_exists_and_safe(root_path(), path)) {
+        auto plan = plan_edit(request, "");
+        if (plan.contents.size() > workspace_detail::max_file) throw std::runtime_error("Edited file exceeds 4 MiB");
+        const auto history = active_history();
+        if (history) history->check_new_edit(path, plan.contents.size());
+        const auto next_hash = fnv1a_64(plan.contents);
+        check_cancelled(cancelled);
+        const auto relative = workspace_detail::utf8(path);
+        const bool accepted = approve({relative, plan.preview, true});
+        check_cancelled(cancelled);
+        if (!accepted) throw std::runtime_error("User declined this change. Do not retry it.");
+
+        const auto created_dirs = create_missing_parents(root_path(), path, cancelled);
+        bool synced = false;
+        try {
+            auto snapshot = edit_file::read(root_path(), path, true);
+            if (history) {
+                synced = history->commit(path, true, std::move(snapshot), std::move(plan.contents), [] {}, cancelled);
+            } else {
+                synced = edit_file::synced(edit_file::commit(root_path(), path, snapshot, plan.contents, cancelled));
+            }
+        } catch (...) {
+            remove_empty_dirs(created_dirs);
+            throw;
+        }
+        record_read_hash(path, next_hash);
+        if (!synced) throw PublicationUncertain{};
+        return "Created file.";
+    }
+
     auto snapshot = edit_file::read(root_path(), path, create);
     if (!workspace_detail::valid_file_text(snapshot.bytes, cancelled)) throw std::runtime_error("Expected UTF-8 text");
     // Reject edits when the file changed on disk after the model last read it.
@@ -368,10 +467,97 @@ std::string Workspace::apply(const EditRequest& request, const ApproveEdit& appr
         synced = edit_file::synced(edit_file::commit(root_path(), path, snapshot, plan.contents, cancelled));
     }
     record_read_hash(path, next_hash);
-    if (!synced) return "File changed, but publication could not be verified or synced. Do not retry.";
+    if (!synced) throw PublicationUncertain{};
     if (create) return "Created file.";
     return replacements == 1 ? "Applied exactly one replacement."
                              : "Applied " + std::to_string(replacements) + " replacements.";
+}
+
+std::string Workspace::delete_file(const std::string& relative, const ApproveEdit& approve,
+                                   const std::function<bool()>& cancelled) const {
+    if (!approve) throw std::runtime_error("Deleting requires approval.");
+    validate_edit_path(relative);
+    if (!is_text(relative) || unsafe_display(relative))
+        throw std::runtime_error("Invalid delete path");
+    const auto path = resolve(relative, cancelled).lexically_relative(root_path());
+    auto snapshot = edit_file::read(root_path(), path, false);
+    if (const auto expected = last_read_hash(path); expected && fnv1a_64(snapshot.bytes) != *expected)
+        throw std::runtime_error("File changed on disk since it was last read. Read the file again before deleting.");
+    const auto rel = workspace_detail::utf8(path);
+    std::string preview;
+    if (workspace_detail::valid_file_text(snapshot.bytes, cancelled)) {
+        preview = checkpoint_diff(rel, false, snapshot.bytes, "");
+    }
+    if (preview.empty() || preview.find("[diff hidden:") != preview.npos ||
+        preview.find("[diff truncated]") != preview.npos ||
+        preview.find("[invalid diff path]") != preview.npos) {
+        preview = "--- a/" + rel + "\n+++ /dev/null\n[delete " + std::to_string(snapshot.bytes.size()) + " bytes]\n";
+    }
+    check_cancelled(cancelled);
+    const bool accepted = approve({rel, preview, false});
+    check_cancelled(cancelled);
+    if (!accepted) throw std::runtime_error("User declined this deletion. Do not retry it.");
+    const bool synced = edit_file::remove_created(root_path(), path, snapshot, cancelled);
+    if (!synced) throw PublicationUncertain{};
+    return "Deleted " + rel + " (not tracked in file undo checkpoints).";
+}
+
+std::string Workspace::move_file(const std::string& from_relative, const std::string& to_relative,
+                                 const ApproveEdit& approve, const std::function<bool()>& cancelled,
+                                 bool create_parents) const {
+    if (!approve) throw std::runtime_error("Moving requires approval.");
+    validate_edit_path(from_relative);
+    validate_edit_path(to_relative);
+    if (!is_text(from_relative) || unsafe_display(from_relative) ||
+        !is_text(to_relative) || unsafe_display(to_relative))
+        throw std::runtime_error("Invalid move path");
+    const auto from_path = resolve(from_relative, cancelled).lexically_relative(root_path());
+    const auto to_path = resolve(to_relative, cancelled).lexically_relative(root_path());
+    if (from_path == to_path)
+        throw std::runtime_error("Source and destination paths are identical.");
+    auto src_snapshot = edit_file::read(root_path(), from_path, false);
+    if (const auto expected = last_read_hash(from_path); expected && fnv1a_64(src_snapshot.bytes) != *expected)
+        throw std::runtime_error("File changed on disk since it was last read. Read the file again before moving.");
+    const bool dst_parent_exists = parent_exists_and_safe(root_path(), to_path);
+    if (!dst_parent_exists && !create_parents)
+        throw std::runtime_error("Destination parent directory does not exist.");
+    edit_file::Snapshot dst_snapshot;
+    if (dst_parent_exists) {
+        dst_snapshot = edit_file::read(root_path(), to_path, true);
+    }
+    const auto from_rel = workspace_detail::utf8(from_path);
+    const auto to_rel = workspace_detail::utf8(to_path);
+    const auto preview = "--- a/" + from_rel + "\n+++ b/" + to_rel + "\n[move " +
+                         std::to_string(src_snapshot.bytes.size()) + " bytes]\n";
+    check_cancelled(cancelled);
+    const bool accepted = approve({to_rel, preview, false});
+    check_cancelled(cancelled);
+    if (!accepted) throw std::runtime_error("User declined this move. Do not retry it.");
+
+    std::vector<fs::path> created_dirs;
+    std::shared_ptr<const edit_file::Identity> dst_id;
+    const auto next_hash = fnv1a_64(src_snapshot.bytes);
+    try {
+        if (!dst_parent_exists) {
+            created_dirs = create_missing_parents(root_path(), to_path, cancelled);
+            dst_snapshot = edit_file::read(root_path(), to_path, true);
+        }
+        dst_id = edit_file::commit(root_path(), to_path, dst_snapshot, src_snapshot.bytes, cancelled);
+    } catch (...) {
+        remove_empty_dirs(created_dirs);
+        throw;
+    }
+    if (!dst_id) throw PublicationUncertain{};
+    bool src_synced = false;
+    try {
+        src_synced = edit_file::remove_created(root_path(), from_path, src_snapshot, cancelled);
+    } catch (const std::exception& error) {
+        record_read_hash(to_path, next_hash);
+        throw std::runtime_error("Created " + to_rel + " but could not remove " + from_rel + ": " + error.what());
+    }
+    record_read_hash(to_path, next_hash);
+    if (!edit_file::synced(dst_id) || !src_synced) throw PublicationUncertain{};
+    return "Moved " + from_rel + " to " + to_rel + " (not tracked in file undo checkpoints).";
 }
 
 } // namespace mint（命名空间结束）

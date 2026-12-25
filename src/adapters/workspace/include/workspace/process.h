@@ -8,12 +8,14 @@
 namespace mint {
 
 enum class ShellSandbox { Off, WorkspaceWrite, ReadOnly };
+enum class CommandOrigin { Model, Terminal };
 
 struct CommandApproval {
     std::string_view command;
     std::string_view preview;
     ShellSandbox sandbox;
     bool background;
+    CommandOrigin origin = CommandOrigin::Model;
 
     // Existing preview-only hosts can still accept a string_view.
     // 旧版仅使用预览文本的宿主仍能接收 string_view。

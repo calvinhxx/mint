@@ -1,5 +1,5 @@
 #include "shell_process.h"
-#include "spill_store.h"
+#include "workspace/workspace.h"
 #include "core/cancellation.h"
 #include "platform/child_process.h"
 
@@ -15,14 +15,27 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #include <utility>
+#ifdef __linux__
+#include <fstream>
+#include <linux/magic.h>
+#include <sys/sysmacros.h>
+#include <sys/vfs.h>
+#endif
 
 namespace mint {
+#ifdef __linux__
+// Implemented in sandbox_linux.cpp.
+// 在 sandbox_linux.cpp 中实现。
+bool landlock_available() noexcept;
+int spawn_landlock_child(int dir_fd, const std::filesystem::path& root,
+                         const std::filesystem::path& scratch_dir,
+                         const std::string& command, const std::vector<std::string>& env,
+                         int out_fd, int in_fd, ShellSandbox sandbox);
+bool is_metadata_less_drvfs(int fd) noexcept;
+#endif
+
 namespace {
 using platform::Pipe;
-constexpr std::size_t output_half = 4096;
-constexpr auto spill_limit = SpillStore::max_spill_bytes;
-constexpr std::size_t background_output_limit = 256 * 1024;
-
 struct Child {
     int pid;
     ~Child() { stop(); }
@@ -67,7 +80,9 @@ std::string escape_sbpl(std::string_view path) {
     }
     return escaped;
 }
+#endif
 
+#if defined(__APPLE__) || defined(__linux__)
 SandboxScratch make_sandbox_scratch() {
     std::error_code ec;
     auto base = std::filesystem::temp_directory_path(ec);
@@ -85,6 +100,18 @@ SandboxScratch make_sandbox_scratch() { return {}; }
 #endif
 
 #ifdef __linux__
+bool has_mount_option(std::string_view options, std::string_view token) noexcept {
+    std::size_t pos = 0;
+    while (pos <= options.size()) {
+        const auto sep = options.find_first_of(",;", pos);
+        const auto part = options.substr(pos, sep == options.npos ? options.size() - pos : sep - pos);
+        if (part == token) return true;
+        if (sep == options.npos) break;
+        pos = sep + 1;
+    }
+    return false;
+}
+
 const char* find_bwrap() noexcept {
     static const char* cached = []() -> const char* {
         for (const char* candidate : {"/usr/bin/bwrap", "/bin/bwrap"}) {
@@ -147,7 +174,21 @@ int launch(int directory, const std::filesystem::path& root, const std::string& 
         args = {"/usr/bin/sandbox-exec", "-p", std::move(sbpl_profile), "--"};
 #elif defined(__linux__)
         const auto* bwrap = find_bwrap();
-        if (!bwrap) throw std::runtime_error("Cannot locate bubblewrap.");
+        if (!bwrap) {
+            if (!landlock_available())
+                throw std::runtime_error("Requested shell sandbox policy is unavailable on this platform. "
+                                         "Use --sandbox off to run unsandboxed.");
+            scratch = make_sandbox_scratch();
+            // Override temp env vars to point at the per-command scratch directory.
+            // 将临时目录环境变量指向本次命令专属的沙箱暂存目录。
+            std::erase_if(env, [](const std::string& entry) {
+                return entry.starts_with("TMPDIR=") || entry.starts_with("TEMP=") || entry.starts_with("TMP=");
+            });
+            env.push_back("TMPDIR=" + scratch.dir.native());
+            env.push_back("TEMP=" + scratch.dir.native());
+            env.push_back("TMP=" + scratch.dir.native());
+            return spawn_landlock_child(directory, root, scratch.dir, command, env, writer, input, sandbox);
+        }
         // Point temp env vars at the sandbox tmpfs instead of host paths.
         // 将临时目录环境变量重置为沙箱内的 tmpfs。
         std::erase_if(env, [](const std::string& entry) {
@@ -177,40 +218,58 @@ int launch(int directory, const std::filesystem::path& root, const std::string& 
                                  "Cannot start command in the workspace");
 }
 
-int capture(int fd, ProcessResult& result, std::size_t limit = 2 * output_half,
-            std::size_t max_bytes = 2 * output_half, bool prefix_only = false) {
-    char bytes[2 * output_half];
+struct FdHolder {
+    int fd = -1;
+    explicit FdHolder(int value = -1) noexcept : fd(value) {}
+    FdHolder(const FdHolder&) = delete;
+    FdHolder& operator=(const FdHolder&) = delete;
+    ~FdHolder() {
+        if (fd >= 0) ::close(fd);
+    }
+};
+
+// Open a validated workspace-relative subdirectory anchored at root_fd without following symlinks.
+// 以 root_fd 为锚点逐级打开已校验的工作区子目录，禁止跟随符号链接。
+int open_relative_dir(int root_fd, const std::filesystem::path& cwd) {
+    if (cwd.empty() || cwd.is_absolute())
+        throw std::invalid_argument("Expected a workspace-relative working directory");
+    constexpr int flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW;
+    int current = ::fcntl(root_fd, F_DUPFD_CLOEXEC, 3);
+    if (current < 0) throw std::runtime_error("Cannot open working directory");
+    for (const auto& part : cwd) {
+        if (part.empty() || part == ".") continue;
+        if (part == ".." || part.has_root_path()) {
+            ::close(current);
+            throw std::invalid_argument("Parent paths are not allowed in working directory");
+        }
+        const int next = ::openat(current, part.c_str(), flags);
+        ::close(current);
+        if (next < 0) throw std::runtime_error("Cannot open command working directory");
+        current = next;
+    }
+    return current;
+}
+
+int capture(int fd, ProcessResult& result, std::size_t limit = ProcessResult::preview_bytes,
+            std::size_t max_bytes = ProcessResult::preview_bytes, bool prefix_only = false,
+            const std::function<void(std::string_view)>& on_output = {}) {
+    char bytes[ProcessResult::preview_bytes];
     const auto n = ::read(fd, bytes, std::min(sizeof(bytes), limit));
     if (n < 0) {
         if (errno == EAGAIN || errno == EINTR) return -errno;
         throw std::runtime_error("Cannot read command output");
     }
-    if (prefix_only) {
-        const auto room = max_bytes > result.output.size() ? max_bytes - result.output.size() : 0;
-        const auto take = std::min(room, static_cast<std::size_t>(n));
-        if (take) result.output.append(bytes, take);
-        if (take < static_cast<std::size_t>(n)) result.truncated = true;
-    } else {
-        const auto chunk = static_cast<std::size_t>(n);
-        if (chunk > 0) {
-            const auto spill_room = spill_limit > result.full_output.size()
-                                        ? spill_limit - result.full_output.size()
-                                        : 0;
-            const auto spill_take = std::min(spill_room, chunk);
-            if (spill_take) result.full_output.append(bytes, spill_take);
-            if (spill_take < chunk) result.full_output_truncated = true;
-        }
-        result.output.append(bytes, chunk);
-        if (result.output.size() > 2 * output_half) {
-            result.truncated = true;
-            result.output.erase(output_half, result.output.size() - 2 * output_half);
-        }
+    if (n > 0) {
+        const std::string_view chunk(bytes, static_cast<std::size_t>(n));
+        if (on_output) on_output(chunk);
+        result.capture(chunk, max_bytes, prefix_only);
     }
     return static_cast<int>(n);
 }
 
 void drain_remaining(int read_fd, ProcessResult& result, std::size_t max_bytes,
-                     bool prefix_only, const std::function<bool()>& cancelled) {
+                     bool prefix_only, const std::function<bool()>& cancelled,
+                     const std::function<void(std::string_view)>& on_output = {}) {
     int pending = 0;
     while (::ioctl(read_fd, FIONREAD, &pending) < 0) {
         if (errno != EINTR) throw std::runtime_error("Cannot inspect command output");
@@ -218,7 +277,7 @@ void drain_remaining(int read_fd, ProcessResult& result, std::size_t max_bytes,
     }
     while (pending > 0) {
         check_cancelled(cancelled);
-        const int n = capture(read_fd, result, static_cast<std::size_t>(pending), max_bytes, prefix_only);
+        const int n = capture(read_fd, result, static_cast<std::size_t>(pending), max_bytes, prefix_only, on_output);
         if (n == -EINTR) continue;
         if (n <= 0) break;
         pending -= n;
@@ -228,7 +287,8 @@ void drain_remaining(int read_fd, ProcessResult& result, std::size_t max_bytes,
 
 ProcessResult monitor_child(Child& child, int read_fd, std::chrono::milliseconds timeout,
                             std::size_t max_bytes, bool prefix_only,
-                            const std::function<bool()>& cancelled, int error_fd = -1) {
+                            const std::function<bool()>& cancelled, int error_fd = -1,
+                            const std::function<void(std::string_view)>& on_output = {}) {
     using namespace std::chrono;
     // Drain both pipes fairly. Git diagnostics can arrive before, during or after its data.
     // 公平读取两个管道，Git 诊断可能在数据之前、期间或之后到达。
@@ -258,13 +318,13 @@ ProcessResult monitor_child(Child& child, int read_fd, std::chrono::milliseconds
         const auto ready = ::poll(readers, 2, delay);
         if (ready < 0 && errno != EINTR) throw std::runtime_error("Cannot monitor command output");
         if (ready <= 0) continue;
-        if (readers[0].revents && !capture(read_fd, result, 2 * output_half, max_bytes, prefix_only))
+        if (readers[0].revents && !capture(read_fd, result, ProcessResult::preview_bytes, max_bytes, prefix_only, on_output))
             readers[0].fd = -1;
-        if (readers[1].revents && !capture(error_fd, errors, 2 * output_half, diagnostic_limit, true))
+        if (readers[1].revents && !capture(error_fd, errors, ProcessResult::preview_bytes, diagnostic_limit, true))
             readers[1].fd = -1;
     }
     child.stop();
-    drain_remaining(read_fd, result, max_bytes, prefix_only, cancelled);
+    drain_remaining(read_fd, result, max_bytes, prefix_only, cancelled, on_output);
     if (error_fd >= 0) {
         drain_remaining(error_fd, errors, diagnostic_limit, true, cancelled);
         result.diagnostics = std::move(errors.output);
@@ -272,6 +332,52 @@ ProcessResult monitor_child(Child& child, int read_fd, std::chrono::milliseconds
     return result;
 }
 } // namespace（匿名命名空间）
+
+#ifdef __linux__
+bool is_metadata_less_drvfs(int fd) noexcept {
+    try {
+        struct statfs mount{};
+        if (::fstatfs(fd, &mount) != 0 || mount.f_type != V9FS_MAGIC) return false;
+        struct stat info{};
+        if (::fstat(fd, &info) != 0) return false;
+        const auto device = std::to_string(major(info.st_dev)) + ":" + std::to_string(minor(info.st_dev));
+        std::ifstream mounts("/proc/self/mountinfo");
+        std::string line;
+        while (std::getline(mounts, line)) {
+            const auto first = line.find(' ');
+            if (first == line.npos) continue;
+            const auto second = line.find(' ', first + 1);
+            if (second == line.npos || !std::string_view(line).substr(second + 1).starts_with(device + " "))
+                continue;
+            const auto sep = line.find(" - 9p ");
+            if (sep == line.npos) continue;
+            const auto src_end = line.find(' ', sep + 6);
+            if (src_end == line.npos) continue;
+            const std::string_view super_opts(line.data() + src_end + 1, line.size() - src_end - 1);
+            const bool is_drvfs = super_opts.starts_with("aname=drvfs;") ||
+                                  super_opts.find(",aname=drvfs;") != std::string_view::npos;
+            if (!is_drvfs) continue;
+            // Parse the mount options field (6th field) as well as super options to avoid path false positives.
+            // 同时解析挂载选项字段与超级块选项字段，避免路径名包含 metadata 时误判。
+            std::string_view mount_opts;
+            std::size_t field_start = 0;
+            for (int f = 0; f < 6; ++f) {
+                const auto sp = line.find(' ', field_start);
+                if (sp == line.npos) break;
+                if (f == 5) {
+                    mount_opts = std::string_view(line).substr(field_start, sp - field_start);
+                    break;
+                }
+                field_start = sp + 1;
+            }
+            if (!has_mount_option(mount_opts, "metadata") && !has_mount_option(super_opts, "metadata"))
+                return true;
+        }
+    } catch (...) {
+    }
+    return false;
+}
+#endif
 
 ProcessResult ShellDirectory::run_git(const std::vector<std::string>& args, std::chrono::milliseconds timeout,
                                       std::size_t max_bytes, const std::function<bool()>& cancelled) const {
@@ -284,6 +390,14 @@ ProcessResult ShellDirectory::run_git(const std::vector<std::string>& args, std:
     env.emplace_back("GIT_TERMINAL_PROMPT=0");
     std::vector<std::string> argv{"git", "--no-pager", "-c", "core.fsmonitor=false",
                                  "-c", "core.untrackedCache=false", "-c", "diff.external=", "-c", "core.pager=cat"};
+#ifdef __linux__
+    // Metadata-less WSL2 DrvFS 9p synthesizes exec bits; ignore file mode to avoid false diffs and slowdowns.
+    // 未启用元数据的 WSL2 DrvFS 9p 会合成执行位，禁用 fileMode 检测以避免误报和性能下降。
+    if (is_metadata_less_drvfs(fd_)) {
+        argv.emplace_back("-c");
+        argv.emplace_back("core.fileMode=false");
+    }
+#endif
     argv.insert(argv.end(), args.begin(), args.end());
     Pipe pipe, errors;
     Child child{platform::spawn_child(argv, env, {.output = pipe.writer, .directory = fd_, .error = errors.writer},
@@ -299,11 +413,14 @@ ShellSandboxInfo shell_sandbox_info() noexcept {
     return {false, "unavailable"};
 #elif defined(__linux__)
     if (find_bwrap()) return {true, "Linux bubblewrap (bwrap)"};
+    if (landlock_available()) return {true, "Linux Landlock + seccomp"};
     return {false, "unavailable"};
 #else
     return {false, "unavailable"};
 #endif
 }
+
+std::string_view Workspace::shell_name() noexcept { return MINT_SHELL_NAME; }
 
 ShellDirectory::ShellDirectory(const std::filesystem::path& root) : root_(root) {
     if (!root.is_absolute() || root.native().find('\0') != root.native().npos)
@@ -322,23 +439,27 @@ void ShellDirectory::verify_directory() const {
 }
 
 ProcessResult ShellDirectory::run(const std::string& command, std::chrono::milliseconds timeout,
-                                  const std::function<bool()>& cancelled, ShellSandbox sandbox) const {
+                                  const std::function<bool()>& cancelled, ShellSandbox sandbox,
+                                  const std::filesystem::path& cwd,
+                                  const std::function<void(std::string_view)>& on_output) const {
     using namespace std::chrono;
     check_cancelled(cancelled);
     if (command.empty() || command.find('\0') != command.npos || timeout <= 0ms)
         throw std::invalid_argument("Invalid command or timeout");
     verify_directory();
+    FdHolder cwd_fd;
+    int run_dir_fd = fd_;
+    if (!cwd.empty()) {
+        cwd_fd.fd = open_relative_dir(fd_, cwd);
+        run_dir_fd = cwd_fd.fd;
+    }
     Pipe pipe;
     SandboxScratch scratch;
-    Child child{launch(fd_, root_, command, pipe.writer, sandbox, scratch)};
+    Child child{launch(run_dir_fd, root_, command, pipe.writer, sandbox, scratch)};
     pipe.close_writer();
-    auto result = monitor_child(child, pipe.reader, timeout, 2 * output_half, false, cancelled);
-    if (result.truncated) {
-        result.output.insert(output_half, "\n[output truncated]\n");
-    } else {
-        result.full_output.clear();
-        result.full_output.shrink_to_fit();
-    }
+    auto result = monitor_child(child, pipe.reader, timeout, ProcessResult::preview_bytes, false,
+                                cancelled, -1, on_output);
+    result.finish_preview();
     return result;
 }
 
@@ -356,15 +477,7 @@ BackgroundProcess::~BackgroundProcess() {
     finish_reader();
 }
 
-bool BackgroundProcess::truncated() const noexcept {
-    const std::lock_guard lock(output_mutex_);
-    return truncated_;
-}
-
-std::string BackgroundProcess::output() const {
-    const std::lock_guard lock(output_mutex_);
-    return output_;
-}
+bool BackgroundProcess::running() const noexcept { return pid_ > 0; }
 
 void BackgroundProcess::read_loop() noexcept {
     char buffer[8192];
@@ -379,12 +492,7 @@ void BackgroundProcess::read_loop() noexcept {
         for (;;) {
             const auto n = ::read(read_fd_, buffer, sizeof(buffer));
             if (n > 0) {
-                const std::lock_guard lock(output_mutex_);
-                output_.append(buffer, static_cast<std::size_t>(n));
-                if (output_.size() > background_output_limit) {
-                    output_.erase(0, output_.size() - background_output_limit);
-                    truncated_ = true;
-                }
+                append({buffer, static_cast<std::size_t>(n)});
                 continue;
             }
             if (n == 0) return;
@@ -419,16 +527,11 @@ void BackgroundProcess::drain() {
     char buffer[8192];
     // Bound a poll even when the producer keeps the pipe continuously readable.
     // 即使子进程持续写入管道，也限制每次轮询的读取量。
-    for (std::size_t consumed = 0; consumed < background_output_limit;) {
+    for (std::size_t consumed = 0; consumed < output_limit;) {
         const auto n = ::read(read_fd_, buffer, sizeof(buffer));
         if (n > 0) {
             consumed += static_cast<std::size_t>(n);
-            const std::lock_guard lock(output_mutex_);
-            output_.append(buffer, static_cast<std::size_t>(n));
-            if (output_.size() > background_output_limit) {
-                output_.erase(0, output_.size() - background_output_limit);
-                truncated_ = true;
-            }
+            append({buffer, static_cast<std::size_t>(n)});
             continue;
         }
         if (n == 0) {
@@ -546,7 +649,7 @@ ProcessResult ShellDirectory::run_hook(const std::string& command, std::string_v
         }
         if (ready == 0) continue;
         if (read_idx >= 0 && (pfds[read_idx].revents & (POLLIN | POLLHUP | POLLERR))) {
-            eof = capture(from_child.reader, result, 2 * output_half, 4096, true) == 0;
+            eof = capture(from_child.reader, result, ProcessResult::preview_bytes, 4096, true) == 0;
         }
         if (write_idx >= 0 && (pfds[write_idx].revents & (POLLOUT | POLLHUP | POLLERR))) {
             const auto written = to_child.write(stdin_payload.substr(sent));

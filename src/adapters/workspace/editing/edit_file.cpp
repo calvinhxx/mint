@@ -3,49 +3,29 @@
 #include "platform/publication.h"
 #include "core/cancellation.h"
 
-#include <stdexcept>
-#include <utility>
-
-#ifndef MINT_NO_EDIT
 #include <cerrno>
 #include <chrono>
-#include <thread>
 #include <charconv>
 #include <cstdint>
 #include <cstdio>
 #include <fcntl.h>
 #include <random>
+#include <stdexcept>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <thread>
 #include <tuple>
 #include <unistd.h>
+#include <utility>
+#ifdef __linux__
+#include <fstream>
+#include <linux/magic.h>
+#include <sys/sysmacros.h>
+#include <sys/vfs.h>
 #endif
 
 namespace mint::edit_file {
 namespace fs = std::filesystem;
-
-#ifdef MINT_NO_EDIT
-Snapshot read(const fs::path&, const fs::path&, bool) {
-    throw std::runtime_error("File edits are unavailable on Windows.");
-}
-
-bool synced(const std::shared_ptr<const Identity>&) { return false; }
-bool same_target(const Snapshot&, const Snapshot&) { return false; }
-bool same_version(const Snapshot&, const Snapshot&) { return false; }
-std::string version(const std::shared_ptr<const Identity>&) { return {}; }
-bool matches_version(std::string_view, const std::shared_ptr<const Identity>&) { return false; }
-bool matches_edited(std::string_view, const std::shared_ptr<const Identity>&, bool) { return false; }
-bool matches_staged(std::string_view, const std::shared_ptr<const Identity>&) { return false; }
-
-std::shared_ptr<const Identity> commit(const fs::path&, const fs::path&, const Snapshot&, std::string_view,
-                                       const std::function<bool()>&, const std::function<void(std::string_view)>&) {
-    throw std::runtime_error("File edits are unavailable on Windows.");
-}
-
-bool remove_created(const fs::path&, const fs::path&, const Snapshot&, const std::function<bool()>&) {
-    throw std::runtime_error("File edits are unavailable on Windows.");
-}
-#else
 
 struct Descriptor {
     int fd = -1;
@@ -53,6 +33,8 @@ struct Descriptor {
     Descriptor(const Descriptor&) = delete;
     Descriptor& operator=(const Descriptor&) = delete;
     ~Descriptor() { if (fd >= 0) ::close(fd); }
+
+    bool close() noexcept { return fd < 0 || ::close(std::exchange(fd, -1)) == 0; }
 
     void reset(int next) {
         if (next < 0) throw std::runtime_error("Cannot safely open edit path");
@@ -242,6 +224,16 @@ bool same_target(const Snapshot& left, const Snapshot& right) {
            same_file(left.identity->original, right.identity->original);
 }
 
+bool same_name(const fs::path& left, const fs::path& right) {
+    return left == right;
+}
+
+bool same_absence(const Snapshot& left, const Snapshot& right) {
+    return left.identity && right.identity && left.identity->source.fd < 0 && right.identity->source.fd < 0 &&
+           left.identity->relative == right.identity->relative &&
+           same_file(status(left.identity->parent.fd), status(right.identity->parent.fd));
+}
+
 bool same_version(const Snapshot& left, const Snapshot& right) {
     return same_target(left, right) && left.identity->relative == right.identity->relative &&
            matches(left.identity->original, right.identity->original) &&
@@ -326,6 +318,50 @@ bool matches_edited(std::string_view recorded_version, const std::shared_ptr<con
 }
 
 namespace {
+#ifdef __linux__
+// DrvFS without metadata synthesizes mode bits from Windows ACLs even after a successful fchmod.
+// 未启用元数据的 DrvFS 即使成功执行 fchmod，也会根据 Windows ACL 合成权限位。
+bool inherited_windows_mode(int fd, const struct stat& initial) {
+    struct statfs mount{};
+    if (::fstatfs(fd, &mount) != 0 || mount.f_type != V9FS_MAGIC) return false;
+    const auto device = std::to_string(major(initial.st_dev)) + ":" + std::to_string(minor(initial.st_dev));
+    std::ifstream mounts("/proc/self/mountinfo");
+    std::string line;
+    while (std::getline(mounts, line)) {
+        const auto first = line.find(' ');
+        if (first == line.npos) continue;
+        const auto second = line.find(' ', first + 1);
+        if (second == line.npos || !std::string_view(line).substr(second + 1).starts_with(device + " ")) continue;
+        if (line.find(" - 9p ") != line.npos && line.find(",aname=drvfs;") != line.npos &&
+            line.find("metadata") == line.npos) return true;
+    }
+    return false;
+}
+
+// Some 9p mounts hide a renamed file until all staging handles have closed.
+// 部分 9p 挂载点在所有暂存句柄关闭之前无法访问重命名后的文件。
+std::shared_ptr<const Identity> recover_9p_rename(
+        Temporary& temp, Identity& held, const struct stat& staged,
+        const fs::path& root, std::string_view replacement) noexcept {
+    struct statfs mount{};
+    if (::fstatfs(temp.dir, &mount) != 0 || mount.f_type != V9FS_MAGIC ||
+        !temp.file.close() || !held.source.close() || !held.synced) return {};
+    try {
+        // Require the same parent, staged inode, metadata and bytes. Only ctime changes on rename.
+        // 核对父目录、暂存文件的 inode、元数据和完整内容。重命名只允许 ctime 变化。
+        const auto live = read(root, held.relative, false);
+        if (live.bytes != replacement || live.identity->birth_suffix != held.birth_suffix ||
+            !matches_staged(version_token(temp.dir, staged, true), live.identity) ||
+            !unchanged(temp.dir, held.relative.filename().c_str(), live.identity->original)) return {};
+        return live.identity;
+    } catch (...) {
+        // The rename already succeeded. Never turn a verification failure into a retryable edit.
+        // 重命名已成功，不能将核验失败当作可以重试的编辑。
+        return {};
+    }
+}
+#endif
+
 void lock_target(Descriptor& parent, const fs::path& root, const fs::path& relative, const Snapshot& expected) {
     if (!expected.identity || expected.identity->relative != relative)
         throw std::runtime_error("Edit path differs from the approved path");
@@ -377,22 +413,33 @@ std::shared_ptr<const Identity> commit(const fs::path& root, const fs::path& rel
     published->relative = relative;
 
     Temporary temp(parent.fd);
-    while (!replacement.empty()) {
+#ifdef __linux__
+    const auto initial = status(temp.file.fd);
+#endif
+    auto remaining = replacement;
+    while (!remaining.empty()) {
         check_cancelled(cancelled);
-        const auto n = ::write(temp.file.fd, replacement.data(), replacement.size());
+        const auto n = ::write(temp.file.fd, remaining.data(), remaining.size());
         if (n < 0 && errno == EINTR) continue;
         if (n <= 0) throw std::runtime_error("Cannot write temporary file");
-        replacement.remove_prefix(static_cast<std::size_t>(n));
+        remaining.remove_prefix(static_cast<std::size_t>(n));
     }
     // A retained writer would prevent Linux from executing an edited script.
     // Linux 上保留可写句柄会阻止运行刚编辑过的脚本。
     published->source.reset(::openat(parent.fd, temp.name.c_str(),
                                       O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_NOCTTY | O_CLOEXEC));
     published->birth_suffix = birth_suffix(published->source.fd);
-    const auto mode = static_cast<mode_t>(create ? 0600 : id.original.st_mode & 0777);
+    auto mode = static_cast<mode_t>(create ? 0600 : id.original.st_mode & 0777);
     if (::fchmod(temp.file.fd, mode) != 0) throw std::runtime_error("Cannot set file permissions");
     if (!platform::sync_descriptor(temp.file.fd)) throw std::runtime_error("Cannot finish temporary file");
     const auto staged = status(temp.file.fd);
+#ifdef __linux__
+    // Only new project files can retain their original inherited mode. Never relax an existing file's mode.
+    // 仅新建项目文件可保留初始继承的权限。已有文件仍须严格保持原权限。
+    if (create && (staged.st_mode & 07777) != mode && initial.st_mode == staged.st_mode &&
+        same_file(initial, staged) && inherited_windows_mode(temp.file.fd, initial))
+        mode = initial.st_mode & 0777;
+#endif
     if (!same_file(staged, status(published->source.fd)) || staged.st_nlink != 1 || (staged.st_mode & 07777) != mode)
         throw std::runtime_error("Temporary file changed");
     if (prepare) prepare(version_token(parent.fd, staged, true));
@@ -419,13 +466,17 @@ std::shared_ptr<const Identity> commit(const fs::path& root, const fs::path& rel
     // Report a failed directory sync separately. The rename already took effect.
     // 目录同步失败时单独报告，此时重命名已经生效。
     published->synced = platform::sync_descriptor(parent.fd);
-    // Keep the published inode, never a later file found by reopening its name. Fail closed on inspection errors.
-    // 保留刚发布的文件句柄，不能重新按名称打开其他文件。无法核对身份时禁止撤销。
-    if (!temp.name.empty() || ::fstat(temp.file.fd, &published->original) != 0 ||
-        published->original.st_nlink != 1 || (published->original.st_mode & 07777) != mode) return {};
+    if (!temp.name.empty()) return {};
+    if (::fstat(temp.file.fd, &published->original) != 0) {
+#ifdef __linux__
+        if (errno == ENOENT) return recover_9p_rename(temp, *published, staged, root, replacement);
+#endif
+        return {};
+    }
+    if (!same_file(staged, published->original) || published->original.st_nlink != 1 ||
+        (published->original.st_mode & 07777) != mode) return {};
     std::swap(published->parent.fd, current.fd);
     return published;
 }
-#endif
 
 } // namespace mint::edit_file（命名空间结束）

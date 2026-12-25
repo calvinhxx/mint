@@ -10,10 +10,12 @@ namespace {
 } // namespace（匿名命名空间）
 
 ShellSandboxInfo Workspace::sandbox_info() noexcept { return {false, "unavailable (shell disabled in build)"}; }
+std::string_view Workspace::shell_name() noexcept { return MINT_SHELL_NAME; }
 void Workspace::validate_command(std::string_view) { unavailable(); }
 
 std::string Workspace::run_command(std::string, std::int64_t, const ApproveCommand&,
-                                   const std::function<bool()>&, ShellSandbox) const { unavailable(); }
+                                   const std::function<bool()>&, ShellSandbox, CommandOrigin,
+                                   std::string, std::function<void(std::string_view)>) const { unavailable(); }
 std::string Workspace::start_job(std::string, const ApproveCommand&, const std::function<bool()>&,
                                  ShellSandbox) const { unavailable(); }
 std::vector<BackgroundJobInfo> Workspace::list_jobs() const { return {}; }

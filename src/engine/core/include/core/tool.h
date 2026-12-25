@@ -148,6 +148,13 @@ struct CommandFailed : std::runtime_error {
     int exit_code;
 };
 
+// The file has changed. Further actions must wait for the user to inspect it.
+// 文件已改动，必须等待用户核查后才能继续操作。
+struct PublicationUncertain : std::runtime_error {
+    PublicationUncertain()
+        : std::runtime_error("File changed, but publication could not be verified or synced. Do not retry.") {}
+};
+
 struct ToolResult {
     std::string call_id;
     std::string output;
@@ -160,6 +167,7 @@ struct ToolResult {
     // 仅用于本地跟踪。未运行的处理函数没有耗时，即使缓存命中成功也是如此。
     std::optional<std::chrono::microseconds> duration{};
     std::optional<int> failed_exit_code{};
+    bool publication_uncertain = false;
 };
 
 } // namespace mint（命名空间结束）

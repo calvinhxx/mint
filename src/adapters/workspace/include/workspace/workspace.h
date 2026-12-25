@@ -43,6 +43,7 @@ struct SearchOptions {
 class Workspace {
 public:
     static WorkspaceCapabilities capabilities() noexcept;
+    static std::string_view shell_name() noexcept;
     static ShellSandboxInfo sandbox_info() noexcept;
     static void validate_command(std::string_view command);
     explicit Workspace(std::filesystem::path root);
@@ -70,9 +71,15 @@ public:
                       const std::function<bool()>& cancelled = {}) const;
     std::string apply_edits(const MultiEditRequest& request, const ApproveEdit& approve,
                             const std::function<bool()>& cancelled = {}) const;
+    std::string delete_file(const std::string& relative, const ApproveEdit& approve,
+                            const std::function<bool()>& cancelled = {}) const;
+    std::string move_file(const std::string& from_relative, const std::string& to_relative,
+                          const ApproveEdit& approve, const std::function<bool()>& cancelled = {},
+                          bool create_parents = false) const;
     std::string run_command(std::string command, std::int64_t timeout_seconds,
                             const ApproveCommand& approve, const std::function<bool()>& cancelled = {},
-                            ShellSandbox sandbox = ShellSandbox::Off) const;
+                            ShellSandbox sandbox = ShellSandbox::Off, CommandOrigin origin = CommandOrigin::Model,
+                            std::string cwd = {}, std::function<void(std::string_view)> on_output = {}) const;
     std::string read_spill(const std::string& id, std::size_t offset = 0, std::size_t limit = 4096,
                            const std::function<bool()>& cancelled = {}) const;
     void clear_spills() const;
