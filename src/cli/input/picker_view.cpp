@@ -7,7 +7,6 @@
 
 #include <algorithm>
 #include <charconv>
-#include <cstdlib>
 #include <optional>
 #include <stdexcept>
 
@@ -140,10 +139,7 @@ private:
     TerminalInput& terminal_;
     std::size_t top_ = 0;
     bool drawn_ = false;
-    bool color_ = [] {
-        const auto* value = std::getenv("NO_COLOR");
-        return !value || !*value;
-    }();
+    bool color_ = console::supports_color(stderr);
 };
 
 std::optional<std::size_t> interactive_pick(TerminalInput& terminal, SearchPicker& picker,
@@ -247,7 +243,8 @@ std::string pick_model(const ModelCatalog* catalog, const std::string& current) 
             console::TurnInterrupt guard;
             TerminalInput terminal;
             if (terminal.active()) {
-                const auto result = interactive_pick(terminal, picker, "Select model   " + catalog->provider);
+                const auto title = catalog->local_only ? "Offline list (unverified)   " : "Select model   ";
+                const auto result = interactive_pick(terminal, picker, title + catalog->provider);
                 return result ? picker.rows()[*result].entry->id : std::string{};
             }
         }
@@ -260,7 +257,7 @@ std::string pick_model(const ModelCatalog* catalog, const std::string& current) 
                           (entry.id == current ? "  (current)\n" : "\n"));
         }
         if (choices.empty()) print(stderr, "No selectable models returned. You can still enter a name.\n");
-        if (choices.size() < catalog->entries.size())
+        if (!catalog->local_only && choices.size() < catalog->entries.size())
             print(stderr, "Use /models list for every model ID and snapshot.\n");
     }
     print(stderr, "Enter a number or model name, or press Enter to cancel.\nModel> ");

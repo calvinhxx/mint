@@ -23,10 +23,11 @@ int Conversation::chat() {
     const auto* second = model.second_child();
     print(stderr, "Mint · " + models_->model_label() + " · " + mode_label() +
                   " · " + web_status() +
-                  (child ? " · read-only subagents enabled (" + child->model +
+                  (child ? (runtime_.worker_edits() ? " · isolated worker edits (" : " · read-only subagents enabled (") + child->model +
                            (second ? ", " + second->model + " · parallel" : "") + ")\n" : "\n") +
                   "/help  /model  /reasoning  /models  /doctor  /usage  /budget  /plan  /trace  /exit  ·  Ctrl+C to cancel\n");
-    if (host_.approve_undo)
+    if (host_.permissions.approve_undo &&
+        (!host_.permissions.capability_enabled || host_.permissions.capability_enabled("edit")))
         print(stderr, "File edits  /checkpoints  /diff  /undo  ·  /save NAME to keep checkpoints across restarts\n");
     if (project_.enabled && project_.start)
         print(stderr, "Models receive AGENTS.md along accessed paths.  /instructions off  /context\n");
@@ -35,10 +36,12 @@ int Conversation::chat() {
     interactive_queue_ = console::can_queue_input();
     if (interactive_queue_)
         print(stderr, "While working  /steer TEXT  /queue TEXT  /drop  /pause  /go  /cancel\n");
+    if (interactive_queue_ && child)
+        print(stderr, "Subagents  /tasks  /cancel ID\n");
     InputHistory inputs;
     std::vector<std::string> persisted;
-    if (host_.load_input_history) {
-        persisted = host_.load_input_history();
+    if (host_.preferences.load_input_history) {
+        persisted = host_.preferences.load_input_history();
         inputs.load(persisted);
     }
     std::string line;
@@ -47,6 +50,7 @@ int Conversation::chat() {
         if (!first) print(stderr, "\n");
         if (display_.screen().active()) {
             std::string title = "Mint · " + models_->model_label() + " · " + mode_label() +
+                                (active_agent_.empty() ? "" : " · @" + active_agent_) +
                                 " · " + (!state.title.empty() ? state.title :
                                            state.name.empty() ? "anonymous" : state.name);
             std::string status = std::to_string(state.session.history().size() / 2) + " turns · " +
@@ -71,7 +75,8 @@ int Conversation::chat() {
             line = std::move(draft_.followups.front());
             draft_.followups.pop_front();
             print(stderr, "Queued question · " + std::to_string(draft_.followups.size()) + " remaining\n");
-        } else if (!read_prompt(prefix, inputs, line, first && !display_.screen().active(), host_.complete_paths)) break;
+        } else if (!read_prompt(prefix, inputs, line, first, display_.screen().active(),
+                                host_.workspace.complete_paths, host_.workspace.edit_in_external_editor)) break;
         first = false;
         const auto start = line.find_first_not_of(" \t\r\n");
         if (start == std::string::npos) continue;
@@ -81,7 +86,7 @@ int Conversation::chat() {
             continue;
         }
         inputs.remember(line);
-        if (host_.append_input_history) host_.append_input_history(line);
+        if (host_.preferences.append_input_history) host_.preferences.append_input_history(line);
         if (command.front() == '!') {
             auto shell_cmd = command.substr(1);
             while (!shell_cmd.empty() && (shell_cmd.front() == ' ' || shell_cmd.front() == '\t'))
@@ -90,13 +95,14 @@ int Conversation::chat() {
                 print(stderr, "Use !CMD to run a local shell command.\n");
             } else if (planning()) {
                 print(stderr, "Plan mode is read-only. Exit plan mode before running !commands.\n");
-            } else if (!host_.run_shell_command) {
-                print(stderr, "Shell commands disabled. Restart with --shell to run !commands.\n");
+            } else if (!host_.workspace.run_shell_command ||
+                       (host_.permissions.capability_enabled && !host_.permissions.capability_enabled("shell"))) {
+                print(stderr, "Shell commands disabled. Restart with --shell or run /permissions shell on to run !commands.\n");
             } else {
                 try {
                     console::TurnInterrupt guard;
-                    const auto output = host_.run_shell_command(std::string(shell_cmd),
-                                                                console::TurnInterrupt::cancelled);
+                    const auto output = host_.workspace.run_shell_command(std::string(shell_cmd),
+                                                                          console::TurnInterrupt::cancelled);
                     if (!output.empty()) {
                         print(stderr, output);
                         if (!output.ends_with('\n')) print(stderr, "\n");

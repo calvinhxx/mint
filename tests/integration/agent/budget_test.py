@@ -41,6 +41,13 @@ def test_budget(mint, root, server):
 
     final = completed(MESSAGE)
     tool = completed(CALL)
+    # The failed context request counts. Retry once only when another request fits.
+    # 上下文超限的请求也计入额度。只有尚有额度时才能再重试一次。
+    overflow = (400, {"error": {"code": "context_length_exceeded"}})
+    error, requests = run(tool, overflow, MINT_MAX_STEPS="2")
+    assert "context_length_exceeded" in error and len(requests) == 2
+    _, requests = run(tool, overflow, final, MINT_MAX_STEPS="3", success=True)
+    assert len(requests) == 3 and requests[-1]["tool_choice"] == "none"
     # A zero balance blocks paid requests locally, but explicit free routes keep their token limits.
     # 零余额在本地阻止付费请求，显式免费的服务仍受 token 限额约束。
     for limit in ("0", "0.000000001"):
@@ -75,9 +82,9 @@ def test_budget(mint, root, server):
     assert "Requests 0/" in error and "unconfirmed" not in error
     error, _ = run(MINT_TURN_USD="0.000001")
     assert "cost budget" in error and "Requests 0/" in error
-    error, _ = run(question="q" * 100000)
+    error, _ = run(question="q" * 310000)
     assert "input budget" in error and "Requests 0/" in error
-    error, _ = run(tool, MINT_TURN_INPUT_TOKENS="10000")
+    error, _ = run(tool, MINT_TURN_INPUT_TOKENS="5500")
     assert "input budget" in error and "Requests 1/" in error
     error, _ = run(tool, MINT_TURN_OUTPUT_TOKENS="115")
     assert "output budget" in error and "Requests 1/" in error
@@ -90,7 +97,9 @@ def test_budget(mint, root, server):
     # Probe the exact cost boundary. Only the reported cache hit lowers the second reservation.
     # 验证金额边界。只有首个请求实际报告的缓存命中，才能降低第二次预留的费用。
     _, calls = run(tool, final, success=True)
-    size = len(json.dumps(calls[1], ensure_ascii=False, separators=(",", ":")).encode()) + 256
+    raw = json.dumps(calls[1], ensure_ascii=False, separators=(",", ":")).encode()
+    asc = sum(1 for b in raw if b < 128)
+    size = (asc + 2) // 3 + (len(raw) - asc) + 256
     limit = (930000 + size * 750 + 125 * 4500) / 1e9
     cap = f"{limit:.9f}"
     _, calls = run(tool, final, success=True, MINT_TURN_USD=cap)

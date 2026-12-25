@@ -8,6 +8,8 @@
 #include "runtime/agent_runtime.h"
 #include "slash_commands.h"
 
+#include <chrono>
+#include <random>
 #include <stdexcept>
 #include <utility>
 
@@ -19,9 +21,9 @@ constexpr auto names_only = "No tracked diff to review. Untracked files are list
                             "Use --review preview or ask about a file with @path.";
 
 GitReviewSnapshot read_review(const WorkspaceHost& host, std::string_view base) {
-    if (!host.git_review) throw std::runtime_error("Git review is unavailable.");
+    if (!host.workspace.git_review) throw std::runtime_error("Git review is unavailable.");
     console::TurnInterrupt guard;
-    auto review = host.git_review(base, console::TurnInterrupt::cancelled);
+    auto review = host.workspace.git_review(base, console::TurnInterrupt::cancelled);
     check_cancelled(console::TurnInterrupt::cancelled);
     return review;
 }
@@ -32,6 +34,12 @@ bool submit(Conversation& chat, ConversationInput input, bool json, bool stream)
                 : chat.ask(std::move(input.prompt), stream, expand);
 }
 } // namespace（匿名命名空间）
+
+std::string automatic_session_name() {
+    const auto now = std::chrono::system_clock::now().time_since_epoch();
+    return "auto-" + std::to_string(std::chrono::duration_cast<std::chrono::seconds>(now).count()) +
+           "-" + std::to_string(std::random_device{}());
+}
 
 ConversationInput read_conversation_input(CliOptions& cli, const WorkspaceHost& host) {
     if (cli.action == CliAction::Serve) return {Kind::Serve};
@@ -63,6 +71,8 @@ int run_conversation(AgentRuntime& runtime, ModelService& registry, CliOptions c
     Conversation chat(runtime, display, registry, std::move(cli.models), cli.trace, std::move(project),
                       cli.semantic_summary, std::move(host));
     chat.set_skills(std::move(cli.skills));
+    if (cli.agent) chat.set_agent(*cli.agent);
+    chat.set_durable(cli.durable);
     chat.set_plan_mode(cli.plan_only);
     if (cli.reasoning_effort) {
         if (const auto effort = parse_reasoning_effort(*cli.reasoning_effort))
@@ -89,6 +99,8 @@ int run_conversation(AgentRuntime& runtime, ModelService& registry, CliOptions c
 void Conversation::review_command(std::string_view argument, bool stream) {
     const auto [first, rest] = split_command(argument);
     const bool preview = first == "preview";
+    if (durable_ && !preview)
+        throw std::runtime_error("Use /review preview in durable chat. Run a Git review in a separate session.");
     const auto base = preview ? rest : argument;
     if (base.find_first_of(" \t") != base.npos) throw std::runtime_error("Use /review [preview] [BASE].");
     const auto review = read_review(host_, base);

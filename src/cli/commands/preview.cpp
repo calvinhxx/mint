@@ -15,8 +15,8 @@ void Conversation::preview_command(std::string_view argument) {
     const auto& session = runtime_.state().session;
     const auto retained = session.history().size() / 2;
     const auto count = std::min(retained, history_limit_.value_or(retained));
-    const auto expanded = host_.expand_mentions && !argument.empty()
-        ? host_.expand_mentions(std::string(argument), console::TurnInterrupt::cancelled)
+    const auto expanded = host_.workspace.expand_mentions && !argument.empty()
+        ? host_.workspace.expand_mentions(std::string(argument), console::TurnInterrupt::cancelled)
         : std::string(argument);
     std::string report = "Local preview · no model, network or hooks\n";
     report += "Model  " + models_->model_label() + "  ·  up to " +

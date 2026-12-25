@@ -62,13 +62,14 @@ def test_sessions(mint, root, server):
         run("--resume", name, "failed", replies=[failure], fail=True)
         assert saved.read_bytes() == snapshot
 
-    history = [("user", goal), ("assistant", "answer-0")]
+    history = [("user", goal), ("assistant", "[Prior actions: read_file(note.txt)]\nanswer-0")]
     for i in range(1, 10):
         question, reply = f"question-{i}", f"answer-{i}"
         result = run("--session" if i == 1 else "--resume", name, question, replies=[answer(reply)])
         assert result.stdout.strip() == reply and "Output 100/200" in result.stderr, result
         sent = [(item["role"], item["content"]) for item in server.calls[0][2]["input"]]
         assert sent == history + [("user", question)]
+        assert "private-tool-body" not in str(sent)
         history.extend([("user", question), ("assistant", reply)])
     uncompressed = json.loads(saved.read_bytes())
     assert "summary" not in uncompressed and len(uncompressed["exchanges"]) == 10

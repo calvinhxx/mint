@@ -16,8 +16,9 @@ def test_scoped_instructions(mint, root, server):
     project = root / "project"
     common, src, ui, core, unused, updated = (
         "rule-root", "rule-source", "rule-界面", "rule-core", "rule-unused", "rule-revised")
+    ci = "rule-actions"
     paths = {common: "AGENTS.md", src: "src/AGENTS.md", ui: "src/ui/AGENTS.md",
-             core: "src/core/AGENTS.md", unused: "src/other/AGENTS.md"}
+             core: "src/core/AGENTS.md", unused: "src/other/AGENTS.md", ci: ".github/AGENTS.md"}
     for marker, name in paths.items():
         path = project / name
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -70,6 +71,20 @@ def test_scoped_instructions(mint, root, server):
         outputs = [item for item in after["input"] if item.get("type") == "function_call_output"]
         assert [item["call_id"] for item in outputs] == ["view", "find", "again"]
         assert "view-evidence" in outputs[0]["output"] and "core-evidence" in outputs[1]["output"]
+
+    # Explicit project dot paths must reach the next inference with their own guidance.
+    # 显式指定的项目点路径应携带适用的规则进入下一次推理。
+    (project / ".gitignore").write_text("ignore-evidence\n", encoding="utf-8")
+    workflow = ".github/workflows/ci.yml"
+    (project / workflow).parent.mkdir()
+    (project / workflow).write_text("name: workflow-evidence\n", encoding="utf-8")
+    before, after = run(completed(call("ignore", "read_file", path=".gitignore"),
+                                  call("workflow", "read_file", path=workflow)), end)
+    check(before, common)
+    check(after, common, ci)
+    outputs = {item["call_id"]: item["output"] for item in after["input"]
+               if item.get("type") == "function_call_output"}
+    assert "ignore-evidence" in outputs["ignore"] and "workflow-evidence" in outputs["workflow"]
 
     # Explicit scopes start with the full chain. A saved conversation retains no stale guidance.
     # 显式指定范围时，首个请求就包含完整规则链。保存的会话不会保留过时规则。
@@ -124,7 +139,7 @@ def test_scoped_instructions(mint, root, server):
     check(before)
     check(after, src, updated)
     assert updated.ljust(16384, "x") in encoded(after)
-    run(completed(read), error="input budget exceeded", MINT_TURN_INPUT_TOKENS="10000")
+    run(completed(read), error="input budget exceeded", MINT_TURN_INPUT_TOKENS="7000")
     (project / paths[core]).write_text(core.ljust(16384, "y"), encoding="utf-8")
     run(completed(read, search), error="32 KiB")
 

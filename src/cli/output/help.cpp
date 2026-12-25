@@ -3,24 +3,34 @@
 #include "slash_commands.h"
 
 #include <algorithm>
+#include <string_view>
 #include <vector>
 
 namespace mint {
 
 std::string format_checks(const std::vector<std::string>& commands) {
-    if (commands.empty()) return "No project checks detected. Pass --verify COMMAND.\n";
+    if (commands.empty()) {
+        if constexpr (build::shell) return "No project checks detected. Pass --shell --verify COMMAND.\n";
+        return "No project checks detected.\n";
+    }
     std::string result = "Detected checks (not run):\n";
     for (const auto& command : commands) result += "  " + command + "\n";
-    if (commands.size() > 1) result += "Multiple checks found. Use --shell --verify auto to choose or specify --verify COMMAND.\n";
+    if (commands.size() > 1) {
+        if constexpr (build::shell)
+            result += "Multiple checks found. Use --shell --verify auto to choose a check.\n";
+        else
+            result += "Multiple checks found. Run the desired command in your terminal.\n";
+    }
     return result;
 }
 
 std::string cli_help() {
+    constexpr bool windows = std::string_view(build::system) == "Windows";
     std::string text = R"(Mint: coding assistant (read-only by default)
 
 Usage
   mint                            Start an interactive chat
-  mint --tui                      Start full-screen chat on a supported POSIX terminal
+  mint --tui                      Full-screen chat on Windows or POSIX (42 columns, 14 rows)
   mint "question"                 Ask once in the current directory
   command | mint                  Read one prompt from stdin (up to 1 MiB)
   mint -- "-question"             Treat remaining args as the prompt
@@ -33,19 +43,29 @@ Modes and permissions
   mint --checks                   List detected check commands without running them
 )";
     if constexpr (build::edit)
-        text += "  mint --edit [question]          Enable file changes with approval rules\n";
-    if constexpr (build::shell)
-        text += "  mint --shell [question]         Enable commands with approval rules\n";
+        text += "  mint --edit [question]          Enable file changes with approval rules\n"
+                "  mint --edit --delegate-edit     Stage parallel worker edits privately and merge on submission\n"
+                "                                  Conflicts or declined approvals stop the entire merge.\n";
+    if constexpr (build::shell) {
+        text += windows ? "  mint --shell [question]         Enable Windows PowerShell commands with approval rules\n"
+                        : "  mint --shell [question]         Enable /bin/sh commands with approval rules\n";
+    }
     if constexpr (build::edit && build::shell)
         text += "  mint --edit --shell [question]  Enable approved edits and shell commands\n";
     if constexpr (build::edit || build::shell)
-        text += "  mint --permission-mode MODE     ask (default), auto-edit or yolo (deny rules still apply)\n"
+        text += "  mint --permission-mode MODE     ask (default), auto-edit, rules or yolo (deny rules take priority)\n"
+                "                                  Rules mode denies unmatched built-in edits, commands and jobs.\n"
+                "                                  Use exact paths in allow_edits and full commands in allow_commands.\n"
+                "                                  Configure process isolation separately.\n"
                 "  mint --yes, -y                  Shorthand for --permission-mode yolo\n";
-    if constexpr (build::shell)
-        text += "  mint --worktree NAME           Create a sibling checkout from HEAD on a new mint/NAME branch\n"
-                "  mint --shell --sandbox MODE     Sandbox policy: off, workspace-write or read-only\n"
-                "  mint --shell --verify CMD       Run approved check before accepting (1 repair max)\n"
+    if constexpr (build::shell) {
+        text += "  mint --worktree NAME            Create a sibling checkout from HEAD on a new mint/NAME branch\n";
+        text += windows ? "  mint --shell --sandbox MODE     Only off is available on Windows. Commands run with your permissions.\n"
+                        : "  mint --shell --sandbox MODE     Choose off, workspace-write or read-only\n";
+        text += "  mint --shell --verify CMD       Run an approved check before accepting (1 repair max)\n"
+                "                                  With --delegate-edit, failure rolls back the merge without repair.\n"
                 "  mint --shell --verify auto      Use a detected check or choose from the list\n";
+    }
     text += R"(  mint --delegate [question]      Allow read-only subagents per turn (MINT_MAX_SUBAGENTS, up to 8)
   mint --parallel-subagents       Run adjacent subagent calls concurrently (up to MINT_MAX_SUBAGENTS)
 
@@ -67,11 +87,16 @@ Models and providers
 
 Sessions and context
   mint --auto-session [question]  Autosave under a generated name in plaintext
+  mint --durable [question]       Save recovery points and worker reports locally in plaintext
+                                  Generates a session name unless you select one. No attachments or schema.
   mint --resume-last [question]   Resume the latest chat for this workspace and endpoint
   mint --no-history               Keep prompt history, recent models and efforts in memory only
   mint --session NAME [question]  Autosave chat and checkpoints locally
   mint --resume NAME [question]   Load a saved session and its checkpoints
   mint --resume NAME --continue   Continue an interrupted task from a saved session
+                                  Add --delegate to reuse worker reports or request new workers.
+  mint --resume NAME --task-status [--json]
+                                  Inspect saved task and worker progress offline without showing content
   mint --sessions                 List saved sessions for this directory
   mint --instructions [PATH]      Inspect the AGENTS.md chain offline
   mint --scope PATH               Preload AGENTS.md rules for a relative path
@@ -82,6 +107,8 @@ Sessions and context
 Extensions and automation
   mint --skills                   List discovered project and user skills offline
   mint --skill NAME               Activate a skill (up to 4, repeatable)
+  mint --agents, mint agents      List discovered custom agent profiles offline
+  mint --agent NAME               Start with a named custom agent profile
   mint --trust-project            Enable servers, hooks and allow rules from .mint/settings.json
   mint --json [question]          Emit JSONL events and final result on stdout
   mint --json --stream [question] Also emit text_delta events while streaming
@@ -97,20 +124,23 @@ Extensions and automation
         text += "  mint --review [preview] [BASE]  Review local Git changes (preview stays offline)\n"
                 "  mint --mcp-server CMD --mcp-tool NAME  Connect a read-only stdio MCP tool (repeatable)\n"
                 "  mint --lsp-server CMD           Connect a read-only stdio LSP server\n"
-                "  mint --hook EVENT=CMD           Hook for pre_turn, post_turn, pre_tool or post_tool (repeatable)\n";
+                "  mint --hook EVENT=CMD           Hook for pre_turn, post_turn, pre_tool, post_tool or stop (repeatable)\n";
     text += "\nInteractive input\n";
     if constexpr (build::shell)
         text += "  !CMD             Run an approved local command without sending to the model (needs --shell)\n";
     text += R"(  /steer TEXT      Redirect the current task at the next safe boundary (plain text only)
-  /queue TEXT      Queue a follow-up while working (POSIX terminal, up to 8)
+  /queue TEXT      Queue a follow-up while working (up to 8)
   /drop            Clear pending follow-ups while working
   /pause  /go      Pause before the next action or resume a paused turn
+  /tasks           List this turn's worker IDs, owners, states and recorded usage
+  /cancel ID       Request cancellation of one running worker by numeric ID
   /cancel          Stop the active turn and clear queued prompts
   /                Filter commands
   ↑↓               Pick suggestion, move between lines or browse history
   Tab / Esc        Complete or open subcommands / close menu
   Enter            Complete partial suggestion, otherwise submit
   Ctrl+O           Newline (also Alt+Enter, Shift+Enter or trailing \ + Enter)
+  Ctrl+G           Edit the current draft in an external editor ($VISUAL / $EDITOR)
   Ctrl+R           Search input history and edit the selection
   Ctrl+P / Ctrl+N  Previous or next input history entry
   Ctrl+C           Clear draft or cancel active turn
@@ -139,7 +169,7 @@ Chat commands
         if (command.name == "/diff" || command.name == "/undo") usage += " [--] [PATH ...]";
         append(usage, command.description);
         if (command.name == "/connect")
-            append("/connect PROVIDER keychain", "Save a key using a hidden prompt (official endpoints, macOS only)");
+            append("/connect PROVIDER keychain", "Save a key using a hidden prompt (official endpoints)");
         if (command.name == "/timeline")
             append("/timeline fork N NAME", "Fork chat through a retained turn, keeping the current checkpoint stack");
         if (command.name == "/undo") {
@@ -186,7 +216,7 @@ Environment
   MINT_HOME                 State directory (default ~/.mint; optional config.json and settings.json)
 )";
     if constexpr (build::shell) {
-        text += R"(  MINT_SHELL_SANDBOX        Default --sandbox mode (off, workspace-write or read-only)
+        text += R"(  MINT_SHELL_SANDBOX        Default --sandbox mode (off)
   MINT_MCP_TIMEOUT_SECONDS  Timeout per stdio MCP request, 1 to 60 (15)
   MINT_LSP_TIMEOUT_SECONDS  Timeout per stdio LSP request, 1 to 60 (15)
   MINT_HOOK_TIMEOUT_SECONDS Timeout per lifecycle hook, 1 to 30 (5)
@@ -222,7 +252,8 @@ Notes
     if constexpr (build::edit)
         text += "  Interactive edits use y for one change, f for this file, t for the turn or a for the session.\n";
     if constexpr (build::shell)
-        text += "  Interactive shell approvals use run for one command, t for the turn or a for the session (default sandbox is off).\n";
+        text += "  Shell approvals use run for one command, t for the turn or a for the session.\n"
+                "  Local ! commands keep separate grants. For !, t means once and a applies only to that exact local command.\n";
     if constexpr (build::edit || build::shell)
         text += "  Approved actions are not rolled back on failure or cancel.\n";
     text += R"(  Local estimates are not billing caps; unconfirmed holds stay in run totals until exit.

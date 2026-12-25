@@ -37,6 +37,42 @@ int main() {
     rejected({"mint", "--version", "question"});
     rejected({"mint", "--doctor", "--version"});
     check(parse({"mint", "--sessions"}).action == CliAction::Sessions);
+    const auto writers = parse({"mint", "--edit", "--delegate-edit", "--durable", "work"});
+    check(writers.delegate_edit && writers.models.delegation && writers.models.parallel_subagents);
+    check(!parse({"mint", "--edit", "--delegate", "--parallel-subagents"}).delegate_edit);
+    check(parse({"mint", "--delegate-edit", "--parallel-subagents", "--edit", "--delegate"}).delegate_edit);
+    rejected({"mint", "--delegate-edit", "work"});
+    rejected({"mint", "--delegate-edit", "--edit", "--delegate-edit"});
+    rejected({"mint", "--delegate-edit", "--edit", "--serve"});
+    const auto durable = parse({"mint", "--durable", "--delegate", "--parallel-subagents", "--json", "work"});
+    check(durable.durable && durable.auto_session && durable.models.parallel_subagents && durable.json);
+    check(parse({"mint", "--durable", "--plan", "--auto-session"}).auto_session);
+    check(!parse({"mint", "--durable", "--session", "topic", "plan"}).auto_session);
+    check(!parse({"mint", "--resume-last", "--durable"}).auto_session);
+    const auto resumed = parse({"mint", "--resume", "topic", "--durable", "--continue"});
+    check(resumed.continue_task && resumed.durable && resumed.resume && !resumed.auto_session);
+    check(!parse({"mint", "--resume", "topic", "--continue"}).durable);
+    rejected({"mint", "--durable", "--durable"});
+    rejected({"mint", "--durable", "--serve"});
+    rejected({"mint", "--durable", "--review"});
+    rejected({"mint", "--durable", "--output-schema", "schema.json", "work"});
+    rejected({"mint", "--durable", "--attach", "a.png", "work"});
+    rejected({"mint", "--durable", "--continue"});
+    rejected({"mint", "--durable", "--auto-session", "--resume", "topic"});
+    const auto status = parse({"mint", "--cwd", "elsewhere", "--task-status", "--resume", "topic", "--json"});
+    check(status.action == CliAction::TaskStatus && status.resume && status.session == "topic" &&
+          status.cwd == "elsewhere" && status.json);
+    rejected({"mint", "--task-status"});
+    rejected({"mint", "--session", "topic", "--task-status"});
+    rejected({"mint", "--resume", "topic", "--task-status", "--continue"});
+    rejected({"mint", "--resume", "topic", "--task-status", "hello"});
+    rejected({"mint", "--resume", "topic", "--task-status", "--durable"});
+    rejected({"mint", "--resume", "topic", "--task-status", "--json", "--stream"});
+    rejected({"mint", "--resume", "topic", "--task-status", "--delegate"});
+    rejected({"mint", "--resume", "topic", "--task-status", "--trust-project"});
+    rejected({"mint", "--resume", "topic", "--task-status", "--provider", "openai"});
+    rejected({"mint", "--resume", "topic", "--task-status", "--edit"});
+    rejected({"mint", "--resume", "topic", "--task-status", "--hook", "pre_turn=echo blocked"});
     check(parse({"mint", "--instructions"}).action == CliAction::Instructions);
     check(parse({"mint"}).project_instructions);
     const auto disabled = parse({"mint", "--no-project-instructions", "inspect"});
@@ -46,7 +82,16 @@ int main() {
     rejected({"mint", "--no-project-instructions", "--no-project-instructions"});
     const auto scoped = parse({"mint", "--instructions", "src/ui"});
     check(scoped.action == CliAction::Instructions && scoped.scope == "src/ui" && !scoped.question);
+    const auto before = parse({"mint", "-C", "other", "--instructions", "src/ui"});
+    const auto after = parse({"mint", "--instructions", "src/ui", "--cwd", "other"});
+    check(before.action == scoped.action && before.scope == scoped.scope && before.cwd == "other");
+    check(after.action == scoped.action && after.scope == scoped.scope && after.cwd == "other");
+    check(!parse({"mint", "--instructions", "-C", "other"}).scope);
     check(parse({"mint", "--scope", "nested/dir", "inspect"}).scope == "nested/dir");
+    rejected({"mint", "--instructions", ""});
+    rejected({"mint", "--instructions", "--no-project-instructions"});
+    rejected({"mint", "--instructions", "--scope", "src"});
+    rejected({"mint", "--scope", "src", "--instructions", "lib"});
     rejected({"mint", "--instructions", "--edit"});
     rejected({"mint", "--instructions", "question", "other"});
     rejected({"mint", "--scope", "src", "--no-project-instructions"});
@@ -156,6 +201,10 @@ int main() {
     const auto help = cli_help();
     const bool has_shell = help.find("mint --shell ") != std::string::npos;
     const bool has_edit = help.find("mint --edit ") != std::string::npos;
+    for (const auto& hints : {format_checks({}), format_checks({"cargo test", "go test ./..."})}) {
+        check((hints.find("--shell") != std::string::npos) == has_shell);
+        check((hints.find("--verify") != std::string::npos) == has_shell);
+    }
     if (has_shell) {
         check(parse({"mint", "--review"}).action == CliAction::Review && !parse({"mint", "--review"}).review_base);
         check(parse({"mint", "--review", "HEAD~1"}).review_base == "HEAD~1");
@@ -248,9 +297,12 @@ int main() {
     // Wave 6 flags: --permission-mode and --yes/-y.
     // 第六批参数：--permission-mode 与 --yes/-y。
     rejected({"mint", "--permission-mode", "yolo", "ask"});
+    rejected({"mint", "--permission-mode", "rules", "inspect"});
     rejected({"mint", "--yes", "ask"});
     rejected({"mint", "--permission-mode", "ask", "--version"});
     if (has_edit) {
+        const auto rules = parse({"mint", "--edit", "--permission-mode", "rules", "--json", "go"});
+        check(rules.approval_mode() == PermissionMode::Rules && !rules.needs_approval_prompt());
         check(parse({"mint", "--edit", "--permission-mode", "ask", "go"}).permission_mode == "ask");
         check(parse({"mint", "--edit", "--permission-mode", "auto-edit", "--json", "go"}).permission_mode == "auto-edit");
         check(parse({"mint", "--serve", "--edit", "--permission-mode", "auto-edit"}).action == CliAction::Serve);
@@ -262,6 +314,10 @@ int main() {
         rejected({"mint", "--serve", "--edit", "--yes"});
     }
     if (has_shell) {
+        const auto rules = parse({"mint", "--json", "--permission-mode", "rules", "--shell", "--verify", "ctest",
+                                  "--output-schema", "report.json", "test"});
+        check(rules.verify == "ctest" && rules.approval_mode() == PermissionMode::Rules && !rules.needs_approval_prompt());
+        rejected({"mint", "--shell", "--permission-mode", "rules", "--yes", "go"});
         check(parse({"mint", "--shell", "-y", "--output-schema", "s.json", "go"}).permission_mode == "yolo");
         rejected({"mint", "--shell", "--permission-mode", "auto-edit", "--json", "go"});
         check(parse({"mint", "--serve", "--shell", "--permission-mode", "auto-edit"}).action == CliAction::Serve);
@@ -272,5 +328,52 @@ int main() {
     if (has_edit && has_shell) {
         check(parse({"mint", "--edit", "--shell", "--yes", "--json", "go"}).permission_mode == "yolo");
         check(parse({"mint", "--serve", "--edit", "--shell", "--yes"}).action == CliAction::Serve);
+    }
+
+    // Bare subcommand aliases at argv[1] and declarative option-group mutex checks.
+    // argv[1] 位置的裸子命令别名以及声明式选项组互斥校验。
+    check(parse({"mint", "doctor"}).action == CliAction::Doctor);
+    check(parse({"mint", "doctor", "network", "--provider", "anthropic"}).action == CliAction::DoctorNetwork);
+    check(parse({"mint", "models"}).action == CliAction::Models);
+    check(parse({"mint", "sessions"}).action == CliAction::Sessions);
+    check(parse({"mint", "skills"}).action == CliAction::Skills);
+    check(parse({"mint", "--agents"}).action == CliAction::Agents);
+    check(parse({"mint", "agents"}).action == CliAction::Agents);
+    const auto agented = parse({"mint", "--agent", "reviewer", "inspect"});
+    check(agented.agent == "reviewer" && agented.question == "inspect");
+    check(parse({"mint", "--agent", "reviewer", "--plan"}).plan_only);
+    check(parse({"mint", "--resume", "topic", "--agent", "reviewer"}).agent == "reviewer");
+    rejected({"mint", "--agents", "extra"});
+    rejected({"mint", "agents", "--json"});
+    rejected({"mint", "--agent"});
+    rejected({"mint", "--agent", ""});
+    rejected({"mint", "--agent", "bad/name", "inspect"});
+    rejected({"mint", "--agent", "a", "--agent", "b", "inspect"});
+    rejected({"mint", "--agent", "reviewer", "--agents"});
+    rejected({"mint", "--agent", "reviewer", "--models"});
+    if (has_shell) {
+        const auto stop_hook = parse({"mint", "--hook", "stop=echo ok", "inspect"});
+        check(stop_hook.hooks.at("stop") == "echo ok");
+    }
+    check(parse({"mint", "checks"}).action == CliAction::Checks);
+    check(parse({"mint", "serve"}).action == CliAction::Serve);
+    const auto sub_status = parse({"mint", "task-status", "--resume", "topic", "--json"});
+    check(sub_status.action == CliAction::TaskStatus && sub_status.resume && sub_status.json);
+    check(parse({"mint", "--", "models"}).question == "models");
+    rejected({"mint", "sessions", "--json"});
+    rejected({"mint", "skills", "extra"});
+    rejected({"mint", "checks", "--web"});
+    rejected({"mint", "models", "--version"});
+    rejected({"mint", "serve", "prompt"});
+    rejected({"mint", "task-status"});
+    if (has_shell) {
+        check(parse({"mint", "review"}).action == CliAction::Review);
+        check(parse({"mint", "review", "main"}).review_base == "main");
+        check(parse({"mint", "review", "preview"}).action == CliAction::ReviewPreview);
+        check(parse({"mint", "review", "preview", "HEAD~2"}).review_base == "HEAD~2");
+        rejected({"mint", "review", "--edit"});
+        rejected({"mint", "review", "preview", "--json"});
+    } else {
+        rejected({"mint", "review"});
     }
 }

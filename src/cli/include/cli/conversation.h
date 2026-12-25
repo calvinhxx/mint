@@ -31,7 +31,9 @@ public:
     ~Conversation();
     void open(const std::string& name, bool allow_new, bool quiet = false);
     void set_skills(std::vector<std::string> skills);
+    void set_agent(std::string name);
     void set_plan_mode(bool enabled) { plan_only_ = enabled; }
+    void set_durable(bool enabled) { durable_ = enabled; }
     void set_reasoning_effort(ReasoningEffort effort);
     void set_show_thinking(bool enabled) { show_thinking_ = enabled; }
     void set_attachments(std::vector<Attachment> attachments) { draft_.attachments = std::move(attachments); }
@@ -42,7 +44,7 @@ public:
     int serve();
 
 private:
-    enum class Output { Terminal, Json };
+    enum class Output { Terminal, Json, JsonRpc };
     bool planning() const;
     PermissionSnapshot permissions() const;
     std::string mode_label() const;
@@ -62,7 +64,10 @@ private:
     void plan_command(std::string_view argument, bool stream);
     void continue_command(std::string_view argument, bool stream);
     void skill_command(std::string_view argument);
+    void agent_command(std::string_view argument);
     void attach_command(std::string_view argument);
+    void paste_command();
+    void edit_prompt_command(std::string_view initial);
     void jobs_command(std::string_view argument) const;
     void review_command(std::string_view argument, bool stream);
     void reset_session_views();
@@ -85,12 +90,14 @@ private:
     Display& display_;
     bool show_trace_;
     bool plan_only_ = false;
+    bool durable_ = false;
     bool show_thinking_ = false;
     ProjectSource project_;
     bool semantic_summary_;
     WorkspaceHost host_;
     std::unique_ptr<ModelController> models_;
     std::vector<std::string> active_skills_;
+    std::string active_agent_;
     struct PromptDraft {
         std::vector<Attachment> attachments;
         std::deque<std::string> followups;

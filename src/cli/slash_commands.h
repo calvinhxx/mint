@@ -8,10 +8,10 @@ namespace mint {
 // Completion inserts only the literal name. Help can add argument placeholders.
 // 补全只插入命令原文，帮助信息可以额外显示参数占位符。
 enum class CommandId {
-    Attach, Budget, Changes, Checkpoints, Checks, Clear, Config,
-    Connect, Context, Continue, Diff, Doctor, Exit, Export,
+    Agent, Agents, Attach, Budget, Changes, Checkpoints, Checks, Clear, Config,
+    Connect, Context, Continue, Diff, Disconnect, Doctor, EditPrompt, Exit, Export,
     Fork, Help, History, Instructions, Jobs, Lsp, Mcp,
-    Model, Models, Permissions, Plan, Preview, Providers, Reasoning,
+    Model, Models, Paste, Permissions, Plan, Preview, Providers, Reasoning,
     Recall, Resume, Review, Rewind, Save, Sessions, Skill,
     Skills, Status, Stream, Thinking, Timeline, Trace, Undo,
     Usage, Version, View

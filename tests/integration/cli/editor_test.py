@@ -40,6 +40,19 @@ def test_editor(mint, root, server):
                         ALL_PROXY=base)
     server.calls, server.replies, server.unexpected = [], [], []
 
+    # Type before the first prompt exists. No wait or timing race should be needed for completion.
+    # 在首次提示符出现前输入，确保补全不依赖等待时间和调度顺序。
+    for flags in ([], ["--tui"]):
+        with terminal() as (master, slave):
+            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 96, 0, 0))
+            saved = termios.tcgetattr(slave)
+            os.write(master, b"/ex\t\r")
+            with terminal_process([mint, "--no-history", *flags], root, env, slave) as process:
+                read_until(master, "mint> ")
+                assert process.wait(timeout=5) == 0
+                assert termios.tcgetattr(slave) == saved
+                assert not server.calls and not server.unexpected
+
     with terminal() as (master, slave):
         saved = termios.tcgetattr(slave)
 
@@ -233,12 +246,32 @@ def test_screen(mint, root, server):
             os.write(master, b"\x1b[6~")
             page = read_until(master, "PgUp/Dn  Esc close")
             assert "27/" in page, page
+            # The query stays local and the active match survives reflow.
+            # 查找只在本地执行，终端尺寸变化后保留当前匹配。
+            os.write(master, b"//models")
+            assert "\x1b[7m/models\x1b[27m" in read_until(master, "Find  /models")
+            os.write(master, b"\r")
+            read_until(master, "n/N next  /models")
+            for key in (b"n", b"N"):
+                os.write(master, key)
+                assert "\x1b[7m/models\x1b[27m" in read_until(master, "n/N next  /models")
+            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 17, 60, 0, 0))
+            assert "\x1b[7m/models\x1b[27m" in read_until(master, "n/N next  /models")
+            os.write(master, "/不存在".encode())
+            read_until(master, "Find  不存在  No matches")
+            os.write(master, b"\x1b")
+            read_until(master, "PgUp/Dn  Esc close")
             os.write(master, b"q")
             read_until(master)
             send_line(master, "/exit")
             read_until(master, "\x1b[?1049l")
             assert process.wait(timeout=5) == 0 and not server.calls
         assert termios.tcgetattr(slave) == saved
+        with terminal_process([mint, "--tui"], root, dict(env, NO_COLOR="1"), slave) as process:
+            first = read_until(master)
+            assert "Full screen unavailable" in first and "\x1b[?1049h" not in first, first
+            send_line(master, "/exit")
+            assert process.wait(timeout=5) == 0 and not server.calls
         with terminal_process([mint, "--tui"], root, dict(env, TERM="dumb"), slave) as process:
             first = read_until(master)
             assert "Full screen unavailable" in first and "\x1b[?1049h" not in first

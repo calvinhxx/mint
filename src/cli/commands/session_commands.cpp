@@ -85,7 +85,8 @@ void Conversation::changes_command(std::string_view argument) {
         print(stderr, "Added to your next question. /changes notes to review or /changes clear to discard.\n");
         return;
     }
-    if (!host_.approve_undo || planning()) return;
+    if (!host_.permissions.approve_undo || planning()) return;
+    if (host_.permissions.capability_enabled && !host_.permissions.capability_enabled("edit")) return;
     const auto target = archive.undo_target(archive.turns.size() - 1 - index);
     if (target.actions.at(slot) == UndoTarget::Action::Blocked) {
         print(stderr, "A later checkpoint touches this path. Review it first.\n");
@@ -101,7 +102,7 @@ void Conversation::changes_command(std::string_view argument) {
     options.paths.push_back(file.path);
     if (*action >= 2) options.hunks.emplace(1, hunks.at(*action - 2));
     console::TurnInterrupt guard;
-    print(stderr, runtime_.undo(turn.id, host_.approve_undo, console::TurnInterrupt::cancelled, options));
+    print(stderr, runtime_.undo(turn.id, host_.permissions.approve_undo, console::TurnInterrupt::cancelled, options));
 }
 
 void Conversation::checkpoint_command(std::string_view verb, std::string_view argument) {
@@ -118,19 +119,21 @@ void Conversation::checkpoint_command(std::string_view verb, std::string_view ar
     }
     auto args = parse_checkpoint_args(argument, verb == "/undo");
     if (verb == "/diff") display_.diff(checkpoints->diff(args.id, args.paths));
-    else if (!host_.approve_undo) print(stderr, "Read-only file access. Restart with --edit to use /undo.\n");
+    else if (!host_.permissions.approve_undo ||
+             (host_.permissions.capability_enabled && !host_.permissions.capability_enabled("edit")))
+        print(stderr, "Read-only file access. Restart with --edit or run /permissions edit on to use /undo.\n");
     else {
-        print(stderr, runtime_.undo(args.id, host_.approve_undo, console::TurnInterrupt::cancelled,
+        print(stderr, runtime_.undo(args.id, host_.permissions.approve_undo, console::TurnInterrupt::cancelled,
                                    {std::move(args.paths), args.skip_conflicts, std::move(args.hunks)}));
     }
 }
 
 std::vector<std::pair<std::string, std::string>> Conversation::recent_entries() const {
     const auto endpoint = runtime_.models().session_scope();
-    if (host_.recent_entries) return host_.recent_entries(endpoint);
-    if (!host_.recent_sessions) throw std::runtime_error("Session listing is unavailable.");
+    if (host_.sessions.recent_entries) return host_.sessions.recent_entries(endpoint);
+    if (!host_.sessions.recent_sessions) throw std::runtime_error("Session listing is unavailable.");
     std::vector<std::pair<std::string, std::string>> entries;
-    for (const auto& id : host_.recent_sessions(endpoint)) entries.emplace_back(id, "");
+    for (const auto& id : host_.sessions.recent_sessions(endpoint)) entries.emplace_back(id, "");
     return entries;
 }
 
@@ -150,8 +153,8 @@ Conversation::CommandEffect Conversation::resume_command(std::string_view name) 
 void Conversation::session_command(std::string_view verb, std::string_view argument) {
     if (verb == "/sessions") {
         if (argument.empty()) {
-            if (!host_.list_sessions) throw std::runtime_error("Session listing is unavailable.");
-            print(stderr, host_.list_sessions());
+            if (!host_.sessions.list_sessions) throw std::runtime_error("Session listing is unavailable.");
+            print(stderr, host_.sessions.list_sessions());
             return;
         }
         const auto [action, value] = split_command(argument);
@@ -176,11 +179,11 @@ void Conversation::session_command(std::string_view verb, std::string_view argum
                                                     : "Session not found: " + name + "\n");
     } else if (verb == "/export") {
         if (argument.empty()) throw std::runtime_error("Specify an export file path.");
-        if (!host_.export_markdown) throw std::runtime_error("Export is unavailable.");
+        if (!host_.workspace.export_markdown) throw std::runtime_error("Export is unavailable.");
         console::TurnInterrupt guard;
         const auto md = format_markdown(runtime_.state(), runtime_.models().primary().model);
         const std::string path(argument);
-        host_.export_markdown(path, md, console::TurnInterrupt::cancelled);
+        host_.workspace.export_markdown(path, md, console::TurnInterrupt::cancelled);
         print(stderr, "Exported conversation to " + path + ".\n");
     } else if (verb == "/fork") {
         if (argument.empty()) throw std::runtime_error("Specify a new session name.");

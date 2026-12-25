@@ -9,14 +9,17 @@
 
 namespace mint {
 
-enum class CliAction { Run, Help, Version, Instructions, Sessions, Skills, Checks, Models, ListModels, SyncModels, Doctor, DoctorNetwork, Review, ReviewPreview, Serve };
+enum class CliAction { Run, Help, Version, Instructions, Sessions, TaskStatus, Skills, Agents, Checks, Models, ListModels, SyncModels, Doctor, DoctorNetwork, Review, ReviewPreview, Serve };
+enum class PermissionMode { Ask, AutoEdit, Rules, Yolo };
 
 struct CliOptions {
     CliAction action = CliAction::Run;
     ModelOptions models;
     bool editing = false;
+    bool delegate_edit = false;
     bool plan_only = false;
     bool continue_task = false;
+    bool durable = false;
     bool shell = false;
     std::optional<std::string> permission_mode;
     std::optional<std::string> verify;
@@ -27,6 +30,7 @@ struct CliOptions {
     std::vector<std::string> mcp_tools;
     std::vector<std::string> attachments;
     std::vector<std::string> skills;
+    std::optional<std::string> agent;
     std::optional<std::string> lsp_server;
     std::map<std::string, std::string> hooks;
     std::optional<std::string> cwd;
@@ -52,6 +56,10 @@ struct CliOptions {
     // An absent question selects stdin or chat. An explicitly empty prompt is invalid.
     // 未提供问题时从标准输入读取或进入对话，显式传入的空问题无效。
     std::optional<std::string> question;
+
+    PermissionMode approval_mode() const;
+    bool needs_approval_prompt() const;
+    bool has_external_tools() const { return mcp_server || mcp_url || lsp_server || !hooks.empty(); }
 };
 
 #ifdef _WIN32

@@ -39,7 +39,7 @@ void require_supported(const ModelProfile& model, Effort effort) {
 ModelController::ModelController(AgentRuntime& runtime, ModelService& registry, ModelOptions options,
                                  const WorkspaceHost& host)
     : runtime_(runtime), host_(host), registry_(registry), models_(std::move(options)) {
-    const auto provider = host_.load_model_effort ? current_provider() : std::string{};
+    const auto provider = host_.preferences.load_model_effort ? current_provider() : std::string{};
     effort_ = preferred_effort(provider, runtime_.models().primary());
 }
 
@@ -52,8 +52,8 @@ ReasoningEffort ModelController::preferred_effort(const std::string& provider, c
     const auto found = efforts_.find({provider, model.model});
     std::optional<Effort> preferred;
     if (found != efforts_.end()) preferred = found->second;
-    else if (host_.load_model_effort && !provider.empty()) preferred = host_.load_model_effort(provider, model.model);
-    const auto level = preferred.value_or(host_.default_reasoning_effort);
+    else if (host_.preferences.load_model_effort && !provider.empty()) preferred = host_.preferences.load_model_effort(provider, model.model);
+    const auto level = preferred.value_or(host_.preferences.default_reasoning_effort);
     return model.reasoning_profile.allows(level) ? level : Effort::Default;
 }
 
@@ -85,9 +85,9 @@ std::optional<ReasoningEffort> ModelController::choose_effort(const ModelProfile
 void ModelController::remember_effort(const std::string& provider, Effort effort) {
     const auto& model = runtime_.models().primary().model;
     efforts_[{provider, model}] = effort;
-    if (provider.empty() || !host_.remember_model_effort) return;
+    if (provider.empty() || !host_.preferences.remember_model_effort) return;
     try {
-        host_.remember_model_effort(provider, model, effort);
+        host_.preferences.remember_model_effort(provider, model, effort);
     } catch (const std::exception&) {
         console::print(stderr, "Could not save reasoning preference. This choice applies in memory only.\n");
     }

@@ -4,7 +4,6 @@
 #include "core/text.h"
 
 #include <algorithm>
-#include <cstdlib>
 #include <optional>
 #include <stdexcept>
 
@@ -193,23 +192,23 @@ private:
     TerminalInput& terminal_;
     std::size_t margin_ = prompt.size();
     std::size_t row_ = 0;
-    bool color_ = [] {
-        const auto* value = std::getenv("NO_COLOR");
-        return !value || !*value;
-    }();
+    bool color_ = console::supports_color(stderr);
 };
 } // namespace（匿名命名空间）
 
 bool read_prompt(std::string_view prefix, const InputHistory& history, std::string& input,
-                 bool show_hint, PathCompleter completer) {
+                 bool first, bool full_screen, PathCompleter completer,
+                 std::function<std::optional<std::string>(std::string_view)> external_editor) {
     std::optional<console::TurnInterrupt> guard(std::in_place);
-    TerminalInput terminal;
-    if (show_hint) {
-        print(stderr, terminal.active() ?
-            "/ commands   @ files   Tab complete   Ctrl+R history   Ctrl+O newline   Enter send\n\n" :
+    std::optional<TerminalInput> terminal(std::in_place, first ? TerminalInput::Pending::KeepFirstPrompt
+                                                              : TerminalInput::Pending::Discard);
+    if (first && !full_screen) {
+        print(stderr, terminal->active() ?
+            "/ commands   @ files   Tab complete   Ctrl+R history   Ctrl+G editor   Ctrl+O newline   Enter send\n\n" :
             "End a line with \\ to continue writing.\n\n");
     }
-    if (!terminal.active()) {
+    if (!terminal->active()) {
+        terminal.reset();
         guard.reset();
         while (line_prompt(prefix, input)) {
             const auto query = recall_query(input);
@@ -223,31 +222,68 @@ bool read_prompt(std::string_view prefix, const InputHistory& history, std::stri
         }
         return false;
     }
-    PromptView view(terminal, prefix);
+    std::optional<PromptView> view(std::in_place, *terminal, prefix);
     InputEditor editor(history, std::move(completer));
     for (;;) {
-        const auto event = terminal.read();
-        const auto size = terminal.size();
+        const auto event = terminal->read();
+        const auto size = terminal->size();
         using Key = TerminalInput::Key;
         if (!size.usable() && event.key != Key::Resize &&
             event.key != Key::Cancel && event.key != Key::Interrupt && event.key != Key::Eof) continue;
         const auto action = editor.handle(event);
+        if (action == Action::ExternalEditor) {
+            if (!external_editor) {
+                view.reset();
+                terminal.reset();
+                print(stderr, "\nExternal editor is unavailable.\n");
+                terminal.emplace();
+                if (!terminal->active()) {
+                    input = editor.text();
+                    return true;
+                }
+                view.emplace(*terminal, prefix);
+                view->draw(editor, Action::Edit);
+                continue;
+            }
+            // Leave raw mode and suspend Ctrl+C handling while the external editor owns the terminal.
+            // 外部编辑器接管终端期间退出原始模式并暂停 Ctrl+C 处理。
+            const std::string current = editor.text();
+            view.reset();
+            terminal.reset();
+            guard.reset();
+            std::optional<std::string> updated;
+            try {
+                updated = external_editor(current);
+            } catch (const std::exception& error) {
+                print(stderr, std::string("\nmint: ") + error.what() + "\n");
+            }
+            guard.emplace();
+            terminal.emplace();
+            if (updated) editor.set_text(std::move(*updated));
+            if (!terminal->active()) {
+                input = editor.text();
+                return true;
+            }
+            view.emplace(*terminal, prefix);
+            view->draw(editor, Action::Edit);
+            continue;
+        }
         const auto query = action == Action::Submit ? recall_query(editor.text()) : std::nullopt;
         if (query || event.key == Key::HistorySearch) {
             if (!history.size()) {
                 if (!query) continue;
-                view.draw(editor, Action::Submit);
+                view->draw(editor, Action::Submit);
                 print(stderr, "No previous input.\n");
                 input.clear();
                 return true;
             }
             const std::string filter(query.value_or(""));
             if (query) editor.handle({Key::Clear});
-            view.search_history(editor, history, filter);
-            view.draw(editor, Action::Edit);
+            view->search_history(editor, history, filter);
+            view->draw(editor, Action::Edit);
             continue;
         }
-        view.draw(editor, action);
+        view->draw(editor, action);
         if (action == Action::Edit) continue;
         input = action == Action::Submit ? editor.text() : std::string{};
         return action != Action::Exit;

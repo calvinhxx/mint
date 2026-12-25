@@ -4,9 +4,11 @@
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 import queue
 import subprocess
 import threading
+import time
 
 from support.cli import responses_env
 from support.loopback import run_scripted, serving
@@ -162,25 +164,28 @@ def test_controls(mint, root, server):
         blocked = subprocess.run([mint, "--serve", flag, "--yes"], cwd=root, env=env,
                                  input=b"", capture_output=True, timeout=5)
         assert blocked.returncode != 0 and "unavailable" in json.loads(blocked.stdout)["error"], blocked
-    if len(supported) < 2:
-        if supported:
-            ready = subprocess.run([mint, "--serve", *supported, "--yes"], cwd=root, env=env,
-                                   input=b"", capture_output=True, timeout=5, check=True)
-            rights = json.loads(ready.stdout)["permissions"]
-            for action in ("edit", "shell"):
-                assert rights[action] == ("auto" if "--" + action in supported else "off")
+    if not supported:
         return
-    for mode, edit, shell in (("auto-edit", "auto", "ask"), ("yolo", "auto", "auto")):
-        rpc = subprocess.run([mint, "--serve", "--edit", "--shell", "--permission-mode", mode],
+    ready = subprocess.run([mint, "--serve", *supported, "--yes"], cwd=root, env=env,
+                           input=b"", capture_output=True, timeout=5, check=True)
+    rights = json.loads(ready.stdout)["permissions"]
+    for action in ("edit", "shell"):
+        assert rights[action] == ("auto" if "--" + action in supported else "off")
+    if "--edit" not in supported:
+        return
+    has_shell = "--shell" in supported
+    for mode, edit, shell in (("auto-edit", "auto", "ask"), ("yolo", "auto", "auto"), ("rules", "rules", "rules")):
+        rpc = subprocess.run([mint, "--serve", *supported, "--permission-mode", mode],
                              cwd=root, env=env, input=b'{"method":"status"}\n', check=True,
                              capture_output=True, timeout=5)
         ready, status = map(json.loads, rpc.stdout.splitlines())
         assert status["permissions"] == ready["permissions"]
         assert status["permissions"]["mode"] == mode and status["permissions"]["edit"] == edit
-        assert status["permissions"]["shell"] == shell and status["permissions"]["sandbox"] == "off"
+        assert status["permissions"]["shell"] == (shell if has_shell else "off")
+        assert status["permissions"]["sandbox"] == ("off" if has_shell else "unavailable")
 
-    # Bidirectional approval RPC in --serve --edit --shell mode.
-    # 验证 --serve --edit --shell 模式下的双向审批 RPC。
+    # Exercise edit approvals even on builds without command execution.
+    # 即便未编译命令执行功能，也要测试编辑审批。
     class ApprovalReply(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
@@ -199,18 +204,56 @@ def test_controls(mint, root, server):
     (root / "note.txt").write_text("alpha\n", encoding="utf-8")
     with ThreadingHTTPServer(("127.0.0.1", 0), ApprovalReply) as app_srv, serving(app_srv):
         app_env = responses_env(root, app_srv)
+        # With no allow rules, reject all actions locally without sending an approval RPC.
+        # 没有允许规则时在本地拒绝所有操作，不发送审批请求。
+        actions = [call("edit", "edit_file", path="note.txt", old_text="alpha", new_text="blocked")]
+        if has_shell:
+            actions.append(call("cmd", "run_command", command="echo blocked"))
+        app_srv.calls = []
+        app_srv.replies = [completed(*actions), (200, answer_body("no changes"))]
+        denied = subprocess.run([mint, "--serve", *supported, "--permission-mode", "rules"],
+                                cwd=root, env=app_env, input=b'{"id":"a","method":"ask","prompt":"try"}\n',
+                                capture_output=True, timeout=6, check=True)
+        assert b"approval_request" not in denied.stdout and not denied.stderr, denied
+        assert len(app_srv.calls) == 2 and not app_srv.replies
+        assert str(app_srv.calls[-1]["input"]).count("No exact allow rule") == len(actions)
+        assert (root / "note.txt").read_text(encoding="utf-8") == "alpha\n"
+        if has_shell:
+            shell = "Windows PowerShell" if os.name == "nt" else "/bin/sh"
+            request = app_srv.calls[0]
+            command_tool = next(t for t in request["tools"] if t["name"] == "run_command")
+            assert shell in command_tool["description"], command_tool
+            if os.name == "nt":
+                assert "PowerShell 5.1" in request["instructions"], request["instructions"]
+
+        def pending_action(identifier):
+            if has_shell:
+                return call(identifier, "run_command", command="echo wait")
+            return call(identifier, "create_file", path="pending.txt", content="pending")
+
         app_srv.calls = []
         app_srv.replies = [
             completed(call("ed1", "edit_file", path="note.txt", old_text="alpha", new_text="beta")),
             (200, answer_body("edited-1")),
             completed(call("ed2", "edit_file", path="note.txt", old_text="beta", new_text="gamma")),
             (200, answer_body("edited-2")),
-            completed(call("cmd1", "run_command", command="echo nope")),
-            (200, answer_body("denied-ok")),
-            completed(call("cmd2", "run_command", command="echo wait")),
+            completed(call("ed3", "create_file", path="拒绝 创建.txt", content="not allowed")),
+            (200, answer_body("file-denied")),
         ]
+        if has_shell:
+            approved = "echo 'check 中文'"
+            sleeping = ("New-Item child-ready -ItemType File; Start-Sleep -Seconds 20"
+                        if os.name == "nt" else ": > child-ready; /bin/sleep 20")
+            app_srv.replies.extend([
+                completed(call("cmd1", "run_command", command="echo nope")),
+                (200, answer_body("denied-ok")),
+                completed(call("cmd2", "run_command", command=approved)),
+                (200, answer_body("ran-command")),
+                completed(call("cmd3", "run_command", command=sleeping)),
+            ])
+        app_srv.replies.append(completed(pending_action("cancel")))
         q = queue.Queue()
-        with subprocess.Popen([mint, "--serve", "--edit", "--shell"], cwd=root, env=app_env, encoding="utf-8",
+        with subprocess.Popen([mint, "--serve", *supported], cwd=root, env=app_env, encoding="utf-8",
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
             def send_rpc(identifier, method, **fields):
                 proc.stdin.write(json.dumps({"id": identifier, "method": method, **fields}) + "\n")
@@ -232,11 +275,14 @@ def test_controls(mint, root, server):
             reader.start()
             try:
                 ready, _ = wait_for(None, "ready")
-                assert ready["permissions"]["edit"] == ready["permissions"]["shell"] == "ask"
-                # 1. Edit approval with allow_file caches permission for subsequent edits to note.txt.
+                assert ready["permissions"]["edit"] == "ask"
+                assert ready["permissions"]["shell"] == ("ask" if has_shell else "off")
+                # A file grant covers subsequent edits of note.txt only.
+                # 文件授权仅覆盖后续对 note.txt 的修改。
                 send_rpc("e1", "ask", prompt="edit note")
                 req1, _ = wait_for("e1", "approval_request")
                 assert req1["kind"] == "edit" and req1["target"] == "note.txt" and "beta" in req1["preview"], req1
+                assert (root / "note.txt").read_text(encoding="utf-8") == "alpha\n"
                 send_rpc("st1", "status", live=True)
                 st1, _ = wait_for("st1", "status")
                 assert st1["pending_approval_id"] == req1["approval_id"], st1
@@ -256,20 +302,60 @@ def test_controls(mint, root, server):
                 assert res2["answer"] == "edited-2" and (root / "note.txt").read_text(encoding="utf-8") == "gamma\n"
                 assert not any(r["type"] == "approval_request" for r in seen2), seen2
 
-                # 2. Deny command with feedback reason propagated to model.
-                send_rpc("d1", "ask", prompt="run cmd")
-                req_d, _ = wait_for("d1", "approval_request")
-                assert req_d["kind"] == "command", req_d
-                send_rpc("bad3", "approve", approval_id=req_d["approval_id"], decision="allow_file")
-                assert "allow_file" in wait_for("bad3", "error")[0]["error"]
-                send_rpc("deny1", "approve", approval_id=req_d["approval_id"], decision="deny", reason="avoid side effects")
-                assert wait_for("deny1", "ok")[0]["method"] == "approve"
-                res_d, _ = wait_for("d1", "result")
-                assert res_d["answer"] == "denied-ok"
-                assert "avoid side effects" in str(app_srv.calls[-1]["input"])
+                # Denials reach the provider without changing the filesystem.
+                # 拒绝理由应送达模型，文件系统保持不变。
+                send_rpc("e3", "ask", prompt="create another file")
+                create, _ = wait_for("e3", "approval_request")
+                assert create["kind"] == "edit" and create["target"] == "拒绝 创建.txt"
+                send_rpc("reject", "approve", approval_id=create["approval_id"], decision="deny", reason="no new files")
+                assert wait_for("reject", "ok")[0]["method"] == "approve"
+                assert wait_for("e3", "result")[0]["answer"] == "file-denied"
+                assert "no new files" in str(app_srv.calls[-1]["input"])
+                assert not (root / "拒绝 创建.txt").exists()
+                if has_shell:
+                    send_rpc("d1", "ask", prompt="run cmd")
+                    req_d, _ = wait_for("d1", "approval_request")
+                    assert req_d["kind"] == "command", req_d
+                    send_rpc("bad3", "approve", approval_id=req_d["approval_id"], decision="allow_file")
+                    assert "allow_file" in wait_for("bad3", "error")[0]["error"]
+                    send_rpc("deny1", "approve", approval_id=req_d["approval_id"], decision="deny",
+                             reason="avoid side effects")
+                    assert wait_for("deny1", "ok")[0]["method"] == "approve"
+                    res_d, _ = wait_for("d1", "result")
+                    assert res_d["answer"] == "denied-ok"
+                    assert "avoid side effects" in str(app_srv.calls[-1]["input"])
 
-                # 3. Cancel while awaiting approval completes cleanly without hanging.
-                send_rpc("c1", "ask", prompt="cancel cmd")
+                    # Check the approved shell and the actual output returned to the provider.
+                    # 核对审批预览中的 Shell 和实际返回给模型的命令输出。
+                    send_rpc("run", "ask", prompt="run a check")
+                    req, _ = wait_for("run", "approval_request")
+                    assert req["target"] == approved and shell in req["preview"], req
+                    assert "unsandboxed" in req["preview"], req
+                    send_rpc("allow", "approve", approval_id=req["approval_id"], decision="allow_once")
+                    assert wait_for("allow", "ok")[0]["method"] == "approve"
+                    assert wait_for("run", "result")[0]["answer"] == "ran-command"
+                    output = next(it["output"] for it in app_srv.calls[-1]["input"]
+                                  if it.get("call_id") == "cmd2" and it["type"] == "function_call_output")
+                    assert "Exit code: 0" in output and "check 中文" in output, output
+
+                    # Wait for a real child process before issuing cancellation.
+                    # 等待子进程确实开始运行后再发送取消请求。
+                    send_rpc("long", "ask", prompt="run a longer check")
+                    req, _ = wait_for("long", "approval_request")
+                    assert req["target"] == sleeping and not (root / "child-ready").exists(), req
+                    send_rpc("allow-long", "approve", approval_id=req["approval_id"], decision="allow_once")
+                    assert wait_for("allow-long", "ok")[0]["method"] == "approve"
+                    deadline = time.monotonic() + 6
+                    while not (root / "child-ready").exists():
+                        assert time.monotonic() < deadline and proc.poll() is None
+                        time.sleep(0.02)
+                    send_rpc("stop-long", "cancel", target_id="long")
+                    assert wait_for("stop-long", "ok")[0]["method"] == "cancel"
+                    assert wait_for("long", "result")[0]["status"] == "cancelled"
+
+                # Cancel while awaiting approval without granting permission.
+                # 等待审批时取消，不授予权限。
+                send_rpc("c1", "ask", prompt="cancel action")
                 wait_for("c1", "approval_request")
                 send_rpc("stop_c1", "cancel", target_id="c1")
                 assert wait_for("stop_c1", "ok")[0]["method"] == "cancel"
@@ -280,6 +366,7 @@ def test_controls(mint, root, server):
                 assert wait_for("bye2", "ok")[0]["method"] == "shutdown"
                 assert proc.wait(timeout=4) == 0
                 assert not proc.stderr.read()
+                assert not app_srv.replies and not (root / "pending.txt").exists()
             finally:
                 if proc.poll() is None:
                     proc.kill()
@@ -287,10 +374,11 @@ def test_controls(mint, root, server):
                 reader.join(timeout=4)
                 assert not reader.is_alive()
 
-        # 4. EOF while awaiting approval exits cleanly without deadlock.
+        # EOF releases an outstanding approval without running the action.
+        # 输入结束时解除审批等待，但不执行操作。
         app_srv.calls = []
-        app_srv.replies = [completed(call("eof1", "run_command", command="echo eof"))]
-        with subprocess.Popen([mint, "--serve", "--shell"], cwd=root, env=app_env, encoding="utf-8",
+        app_srv.replies = [completed(pending_action("eof1"))]
+        with subprocess.Popen([mint, "--serve", *supported], cwd=root, env=app_env, encoding="utf-8",
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
             proc.stdin.write(json.dumps({"id": "eof_ask", "method": "ask", "prompt": "wait"}) + "\n")
             proc.stdin.flush()
@@ -299,6 +387,7 @@ def test_controls(mint, root, server):
                     proc.stdin.close()
                     break
             assert proc.wait(timeout=4) == 0
+            assert proc.stdin.closed and not (root / "pending.txt").exists()
 
 
 if __name__ == "__main__":

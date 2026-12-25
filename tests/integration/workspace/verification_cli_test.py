@@ -176,5 +176,54 @@ def test_verification(mint, root, server):
     ask([chat_reply(refusal="Declined.")], [], **chat)
 
 
+def test_rules_mode(mint, root, server):
+    home = root / "home"
+    home.mkdir()
+    env = responses_env(root, server, MINT_HOME=str(home), PATH=os.defpath)
+    check = "printf x >> verified"
+    (home / "settings.json").write_text(json.dumps({"permissions": {
+        "allow_commands": [check, "touch allowed", "touch denied file"],
+        "allow_edits": ["ok.txt", "locked.txt"],
+    }}), encoding="utf-8")
+    (root / ".mint").mkdir()
+    (root / ".mint/settings.json").write_text(json.dumps({"permissions": {
+        "deny_commands": ["touch denied"], "deny_edits": ["locked.txt"],
+        "allow_commands": ["touch untrusted"], "allow_edits": ["other.txt"],
+    }}), encoding="utf-8")
+
+    # Project denies still apply without trust. Only complete, trusted allow entries can authorize an action.
+    # 未信任项目时拒绝规则仍生效，只有完整匹配的可信允许项才能授权操作。
+    calls = [call("allowed", "run_command", command="touch allowed"),
+             call("extended", "run_command", command="touch allowed extra"),
+             call("denied", "run_command", command="touch denied file"),
+             call("untrusted", "run_command", command="touch untrusted"),
+             call("write", "create_file", path="ok.txt", content="ok"),
+             call("locked", "create_file", path="locked.txt", content="no"),
+             call("other", "create_file", path="other.txt", content="no")]
+    flags = ["--json", "--shell", "--permission-mode", "rules", "--verify"]
+    result = run_cli(mint, root, server, "--edit", *flags, check, "check permissions", env=env,
+                     replies=[completed(*calls), answer("done")])
+    assert result.returncode == 0 and not result.stderr, result
+    assert json.loads(result.stdout.splitlines()[-1])["status"] == "completed"
+    outputs = {item["call_id"]: item["output"] for item in server.calls[1][2]["input"]
+               if item.get("type") == "function_call_output"}
+    assert "Exit code: 0" in outputs["allowed"] and (root / "allowed").exists(), outputs
+    assert (root / "ok.txt").read_text() == "ok" and (root / "verified").read_text() == "x"
+    for key in ("denied", "locked"):
+        assert "deny rule" in outputs[key], outputs
+    for key in ("extended", "untrusted", "other"):
+        assert "No exact allow rule" in outputs[key], outputs
+    for name in ("extra", "denied", "file", "untrusted", "locked.txt", "other.txt"):
+        assert not (root / name).exists(), name
+
+    # A rejected completion check cannot commit a draft or trigger a repair request.
+    # 被拒绝的验收命令不能提交草稿或触发修复请求。
+    blocked = run_cli(mint, root, server, *flags, "touch missing", "verify", env=env, replies=[answer("draft")])
+    final = json.loads(blocked.stdout.splitlines()[-1])
+    assert blocked.returncode != 0 and final["status"] == "failed" and "No exact allow rule" in final["error"], blocked
+    assert not (root / "missing").exists()
+
+
 if __name__ == "__main__":
     run_scripted(test_verification)
+    run_scripted(test_rules_mode)

@@ -74,6 +74,14 @@ void InputEditor::recall_at(std::size_t index) {
     too_long_ = false;
 }
 
+void InputEditor::set_text(std::string text) {
+    text_ = std::move(text);
+    cursor_ = text_.size();
+    suggestions_.clear();
+    selected_ = 0;
+    too_long_ = false;
+}
+
 std::size_t InputEditor::line_start() const {
     const auto last = cursor_ ? text_.rfind('\n', cursor_ - 1) : std::string::npos;
     return last == std::string::npos ? 0 : last + 1;
@@ -244,6 +252,7 @@ InputEditor::Action InputEditor::handle(const TerminalInput::Event& event) {
     case Key::End: cursor_ = line_end(); suggestions_.clear(); break;
     case Key::Left: cursor_ = previous_char(text_, cursor_); suggestions_.clear(); break;
     case Key::Right: cursor_ = next_char(text_, cursor_); suggestions_.clear(); break;
+    case Key::ExternalEditor: return Action::ExternalEditor;
     case Key::PageUp:
     case Key::PageDown:
     case Key::HistorySearch:

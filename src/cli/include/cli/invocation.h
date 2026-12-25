@@ -22,6 +22,7 @@ struct ConversationInput {
     std::vector<Attachment> attachments{};
 };
 
+std::string automatic_session_name();
 ConversationInput read_conversation_input(CliOptions& cli, const WorkspaceHost& host);
 int run_conversation(AgentRuntime& runtime, ModelService& registry, CliOptions cli,
                      ProjectSource project, WorkspaceHost host, ConversationInput input);

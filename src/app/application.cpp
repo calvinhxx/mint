@@ -6,6 +6,7 @@
 #include "cli/diagnostics.h"
 #include "cli/display.h"
 #include "cli/invocation.h"
+#include "cli/json_events.h"
 #include "cli/log_bridge.h"
 #include "cli/web.h"
 #include "logging/log.h"
@@ -14,13 +15,12 @@
 #include "providers/user_config.h"
 #include "runtime/agent_runtime.h"
 #include "session/session_store.h"
+#include "workspace/agents.h"
 #include "workspace/project_instructions.h"
 #include "workspace/skills.h"
 
 #include <algorithm>
-#include <chrono>
 #include <filesystem>
-#include <random>
 #include <memory>
 #include <stdexcept>
 #include <utility>
@@ -71,10 +71,6 @@ int start_conversation(CliOptions cli, const fs::path& root, const UserConfig& d
                        const Settings& settings, ModelService& registry, ModelRouter models,
                        ProjectSource project, std::optional<std::uint64_t> run_limit) {
     Workspace workspace(root);
-    auto permissions = make_permissions(cli, defaults, settings);
-    if (cli.verify == "auto") cli.verify = choose_verification(workspace, settings);
-    const auto& approvals = permissions.approvals;
-    auto config = agent_config(cli, defaults, approvals);
     auto storage = std::make_unique<SessionStore>(root, models.session_scope());
     if (cli.resume_latest) {
         const auto recent = storage->recent(1);
@@ -82,10 +78,28 @@ int start_conversation(CliOptions cli, const fs::path& root, const UserConfig& d
         cli.session = recent.front();
         cli.resume = true;
     } else if (cli.auto_session) {
-        const auto now = std::chrono::system_clock::now().time_since_epoch();
-        cli.session = "auto-" + std::to_string(std::chrono::duration_cast<std::chrono::seconds>(now).count()) +
-                      "-" + std::to_string(std::random_device{}());
+        cli.session = automatic_session_name();
     }
+    const bool configured_tools = !settings.mcp_servers.empty() || !settings.lsp_servers.empty() || !settings.hooks.empty();
+    if (cli.continue_task && (cli.has_external_tools() || configured_tools || cli.output_schema)) {
+        // Resolve the saved task's restrictions before connecting tools or installing hooks.
+        // 连接工具或安装钩子之前，先确定已保存任务的权限限制。
+        const auto saved = storage->open(cli.session);
+        if (const auto& task = saved.session.paused()) {
+            if (task->durable && cli.output_schema)
+                throw std::runtime_error("Resume the durable task without --output-schema.");
+            if (task->plan_only) {
+                if (cli.has_external_tools())
+                    throw std::runtime_error("Resume plan mode without external servers or command hooks.");
+                cli.plan_only = true;
+            }
+        }
+    }
+    auto permissions = make_permissions(cli, defaults, settings);
+    if (cli.verify == "auto") cli.verify = choose_verification(workspace, settings);
+    const auto& approvals = permissions.approvals;
+    auto config = agent_config(cli, defaults, approvals);
+    if (cli.delegate_edit) config.worker_edits = worker_edits(workspace, approvals.edit);
     std::optional<OutputSchema> schema;
     if (cli.output_schema) {
         schema = load_output_schema(*cli.output_schema);
@@ -104,36 +118,44 @@ int start_conversation(CliOptions cli, const fs::path& root, const UserConfig& d
     // Validate local inputs before launching any external server.
     // 启动外部服务之前先校验本地输入。
     for (const auto& skill : cli.skills) static_cast<void>(load_skill(root, skill));
+    if (cli.agent) static_cast<void>(load_agent_profile(root, *cli.agent));
     if (settings.project_skipped_privileged && !cli.json && cli.action != CliAction::Serve)
         print(stderr, "Project .mint/settings.json has servers, hooks, verification or allow rules (pass --trust-project to enable).\n");
     auto host = workspace_host(workspace, root, cli, approvals, settings, std::move(schema));
     if (const auto level = parse_reasoning_effort(reasoning_effort_from_env(&defaults)))
-        host.default_reasoning_effort = *level;
-    host.web = std::move(permissions.web);
-    host.permission_report = std::move(permissions.describe);
-    host.permission_snapshot = std::move(permissions.snapshot);
-    host.reset_permissions = std::move(permissions.reset);
-    host.set_approval_prompter = std::move(permissions.set_approval_prompter);
-    host.configuration = describe_configuration(cli, defaults, settings, config);
+        host.preferences.default_reasoning_effort = *level;
+    host.permissions.web = std::move(permissions.web);
+    host.permissions.permission_report = std::move(permissions.describe);
+    host.permissions.permission_snapshot = std::move(permissions.snapshot);
+    host.permissions.reset_permissions = std::move(permissions.reset);
+    host.permissions.set_approval_prompter = std::move(permissions.set_approval_prompter);
+    host.permissions.set_capability = std::move(permissions.set_capability);
+    host.permissions.set_permission_mode = std::move(permissions.set_mode);
+    host.permissions.capability_enabled = std::move(permissions.capability_enabled);
+    host.permissions.configuration = describe_configuration(cli, defaults, settings, config);
     auto input = read_conversation_input(cli, host);
     for (const auto& path : cli.attachments)
-        input.attachments.push_back(host.load_attachment(path));
+        input.attachments.push_back(host.workspace.load_attachment(path));
     const bool interactive = input.kind == ConversationInput::Kind::Chat;
     const bool serving = input.kind == ConversationInput::Kind::Serve;
     const bool clean = input.kind == ConversationInput::Kind::NoChanges;
-    auto tools = clean ? ToolSet{} : connect_tools(workspace, approvals, host.web, cli, settings, root);
-    host.list_mcp = [summary = std::move(tools.mcp_summary)] {
+    ToolSet tools;
+    if (!clean) {
+        ScopedMcpApprover mcp_scope(permissions.approve_mcp);
+        tools = connect_tools(workspace, approvals, host.permissions.web, cli, settings, root);
+    }
+    host.extensions.list_mcp = [summary = std::move(tools.mcp_summary)] {
         return summary.empty() ? std::string("No MCP servers connected.\n") : summary;
     };
-    host.list_lsp = [summary = std::move(tools.lsp_summary)] {
+    host.extensions.list_lsp = [summary = std::move(tools.lsp_summary)] {
         return summary.empty() ? std::string("No LSP servers connected.\n") : summary;
     };
-    auto checkpoints = interactive || !cli.session.empty() ? workspace.enable_checkpoints() : nullptr;
+    auto checkpoints = interactive || !cli.session.empty() || cli.delegate_edit ? workspace.enable_checkpoints() : nullptr;
     AgentRuntime runtime(std::move(tools.registry), std::move(models), std::move(config),
                          std::move(storage), {}, run_limit, std::move(checkpoints));
     const auto log_subscription = runtime.subscribe(log_runtime_event);
     const auto grant_subscription = runtime.subscribe(
-        [clear = std::move(permissions.end_turn), web = host.web, &runtime](const RuntimeEvent& event) {
+        [clear = std::move(permissions.end_turn), web = host.permissions.web, &runtime](const RuntimeEvent& event) {
             if (std::holds_alternative<TurnFinished>(event.data)) web->finish_turn();
             if (std::holds_alternative<TurnStarted>(event.data) || std::holds_alternative<TurnFinished>(event.data))
                 clear();
@@ -151,19 +173,20 @@ int start_conversation(CliOptions cli, const fs::path& root, const UserConfig& d
 
 int run(CliOptions cli) {
     log_startup(cli);
-    fs::path root = cli.cwd ? fs::path(*cli.cwd) : fs::path(".");
+    fs::path root = cli.cwd ? fs::path(std::u8string(cli.cwd->begin(), cli.cwd->end())) : fs::path(".");
     if (cli.worktree) {
         if ((cli.question && cli.question->find_first_not_of(" \t\r\n") == std::string::npos) ||
             (!cli.question && (!console::is_terminal() || cli.json || cli.output_schema)))
             throw std::runtime_error("Use --worktree NAME with a prompt or interactive terminal.");
         console::TurnInterrupt guard;
         root = Workspace(root).create_worktree(*cli.worktree, console::TurnInterrupt::cancelled);
-        print(stderr, "Created " + root.string() + " from HEAD on mint/" + *cli.worktree +
+        const auto path = root.u8string();
+        cli.cwd.emplace(path.begin(), path.end());
+        print(stderr, "Created " + *cli.cwd + " from HEAD on mint/" + *cli.worktree +
                       ". Uncommitted changes stay in the original workspace.\n");
         // Child tool processes and relative paths must resolve inside the new checkout.
         // 让工具子进程和相对路径指向新的工作树。
         fs::current_path(root);
-        cli.cwd = root.string();
     }
     ProjectSource project{[root] { return make_project_resolver(root); }, cli.project_instructions, cli.scope.value_or(".")};
     // Local commands must not load credentials, configure providers or start tool servers.
@@ -172,7 +195,17 @@ int run(CliOptions cli) {
     case CliAction::Version: print(stdout, version_banner()); return 0;
     case CliAction::Help: print(stdout, cli_help()); return 0;
     case CliAction::Sessions: print(stdout, list_sessions(root)); return 0;
+    case CliAction::TaskStatus: {
+        // Inspect the saved index without acquiring a runtime or recovering interrupted edits.
+        // 仅读取已保存的索引，不创建运行时，也不恢复中断的编辑。
+        const auto state = SessionStore(root, {}).inspect(cli.session);
+        const auto& task = state.session.paused();
+        if (cli.json) write_json_line(stdout, format_task_status(state.name, state.revision, task ? &*task : nullptr));
+        else print(stdout, format_task_progress(state));
+        return 0;
+    }
     case CliAction::Skills: print(stdout, list_skills(root, {})); return 0;
+    case CliAction::Agents: print(stdout, list_agents(root, {})); return 0;
     case CliAction::Checks: print(stdout, format_checks(verification_labels(Workspace(root).verification_checks()))); return 0;
     case CliAction::Instructions: print(stdout, project.describe()); return 0;
     case CliAction::ReviewPreview: {
@@ -199,8 +232,7 @@ int run(CliOptions cli) {
         }
         return 0;
     }
-    if (doctor && Workspace::capabilities().shell)
-        print(stdout, "Shell sandbox  " + Workspace::sandbox_info().backend + "\n");
+    if (doctor) print(stdout, shell_diagnostics());
     if (doctor && defaults.loaded) print(stdout, "Config  loaded (~/.mint/config.json)\n");
     if (!cli.summary_set && defaults.summary_mode) cli.semantic_summary = *defaults.summary_mode == "semantic";
     const auto run_limit = run_limit_from_env(&defaults);

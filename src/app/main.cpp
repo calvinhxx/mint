@@ -5,6 +5,7 @@
 #include "logging/log.h"
 
 #include <exception>
+#include <optional>
 #include <string_view>
 #include <utility>
 
@@ -46,6 +47,8 @@ int main(int argc, char* argv[]) {
         console::initialize();
         auto cli = mint::parse_cli_options(argc, argv);
         json_mode = cli.json || cli.action == mint::CliAction::Serve;
+        std::optional<console::TerminalOutput> terminal;
+        if (!json_mode) terminal.emplace();
         return mint::app::run(std::move(cli));
     } catch (const std::exception& error) {
         MINT_LOG_ERROR(std::string("[cli] failed error=") + error.what());

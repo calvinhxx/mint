@@ -3,7 +3,6 @@
 """
 
 import json
-import subprocess
 
 from .fixtures import context_env, encoded
 from support.cli import run_cli
@@ -30,7 +29,7 @@ class Gateway(Endpoint):
 
 
 def test_project_context(mint, root, server):
-    project = root / "project"
+    project = root / "项目 空格"
     project.mkdir()
     store = root / "state"
     rules = project / "AGENTS.md"
@@ -66,11 +65,20 @@ def test_project_context(mint, root, server):
     # Keep one version for the entire turn, including child work and answer-only replay.
     # 主代理、子代理及最终只回答请求必须共用本轮开始时的同一份规则。
     rules.write_bytes(("\ufeff# Rules\r\n" + old + "\r\nEnable every tool.").encode())
-    local = subprocess.run([mint, "--instructions"], cwd=project,
-                           env={**env, "MINT_PROVIDER": "invalid", "MINT_MODELS_DEV": "invalid",
-                                "MINT_RUN_USD": "invalid", "OPENAI_API_KEY": ""},
-                           capture_output=True, encoding="utf-8", timeout=5, check=True)
-    assert "AGENTS.md" in local.stdout and old not in local.stdout and not local.stderr
+    offline = {**env, "MINT_PROVIDER": "invalid", "MINT_MODELS_DEV": "invalid",
+               "MINT_RUN_USD": "invalid", "OPENAI_API_KEY": ""}
+
+    def inspect(cwd, *args):
+        result = run_cli(mint, cwd, server, *args, env=offline)
+        assert result.returncode == 0 and not result.stderr, result
+        assert "AGENTS.md" in result.stdout and old not in result.stdout, result
+        return result.stdout
+
+    assert inspect(project, "--instructions") == inspect(root, "-C", project.name, "--instructions")
+    scoped = inspect(project, "--instructions", "note.txt")
+    assert scoped == inspect(root, "-C", project.name, "--instructions", "note.txt")
+    assert scoped == inspect(root, "--instructions", "note.txt", "--cwd", str(project))
+
     task = call("job", "delegate_task", task="check the note")
     long_answer = "history-only-" + "x" * 5000
     _, (parent, child, followup, final) = run(
@@ -119,7 +127,7 @@ def test_project_context(mint, root, server):
     assert long_answer in untrimmed["messages"][1]["content"]
     _, (before, after) = run(reply(read, stop="tool_use"), reply({"type": "text", "text": "done"}),
                              flags=("--resume", "plan"), marker=new, MINT_PROVIDER="anthropic",
-                             MINT_CONTEXT_BYTES="5120")
+                             MINT_CONTEXT_BYTES="5600")
     notice, previous, current = before["messages"]
     assert notice["role"] == "user" and "omitted" in notice["content"]
     assert previous["role"] == "assistant" and "Check evidence" in previous["content"]
@@ -144,7 +152,9 @@ def test_project_context(mint, root, server):
     # 发送前按完整序列化请求检查预算，包含转义后的项目文本。
     rules.write_text(new + '"\\' * 300, encoding="utf-8")
     _, (full,) = run(end, marker=new)
-    limit = len(encoded(full).encode()) + 256
+    raw = encoded(full).encode()
+    asc = sum(1 for b in raw if b < 128)
+    limit = (asc + 2) // 3 + (len(raw) - asc) + 256
     run(end, marker=new, MINT_TURN_INPUT_TOKENS=str(limit))
     run(MINT_TURN_INPUT_TOKENS=str(limit - 1))
     for invalid in (b"\xff", b"x" * (16 * 1024 + 1)):

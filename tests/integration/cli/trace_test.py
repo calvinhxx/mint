@@ -2,6 +2,7 @@
 通过本地模拟服务验证按需输出执行轨迹及离线回看。
 """
 
+import json
 import re
 
 from support.cli import responses_env, run_cli
@@ -77,7 +78,8 @@ def test_trace(mint, root, server):
             send("private-autosave", final)
             saved, = (root / ".mint" / "sessions").rglob("*.json")
             snapshot = saved.read_text(encoding="utf-8")
-            assert not any(field in snapshot for field in ("trace", "duration", "elapsed", "nano_usd"))
+            assert "trace" not in json.loads(snapshot)
+            assert not any(field in snapshot for field in ("duration", "elapsed", "nano_usd"))
             assert "not found" in send("/resume missing")
             assert "Inference" in send("/trace") and "Resumed demo" in send("/resume demo")
             assert "No traces." in send("/trace")

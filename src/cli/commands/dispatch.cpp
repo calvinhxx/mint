@@ -4,6 +4,7 @@
 #include "cli/console.h"
 #include "cli/diagnostics.h"
 #include "cli/display.h"
+#include "cli/invocation.h"
 #include "model_controller.h"
 #include "cli/web.h"
 #include "runtime/agent_runtime.h"
@@ -36,11 +37,31 @@ Conversation::CommandEffect Conversation::dispatch_command(std::string_view comm
                                                             : models_->models_command(argument);
         if (!switched) return CommandEffect::Next;
         plan_only_ = was_planning;
-        reset_session_views();
+        if (durable_) open(automatic_session_name(), true);
+        else {
+            reset_session_views();
+            print(stderr, "Autosave off.\n");
+        }
         return CommandEffect::ClearHistory;
     }
     case CommandId::Connect:
     case CommandId::Providers: models_->providers_command(argument, entry->id == CommandId::Connect); break;
+    case CommandId::Disconnect: {
+        const auto [provider, action] = split_command(argument);
+        if (provider.empty() || action != "keychain")
+            throw std::runtime_error("Use /disconnect PROVIDER keychain.");
+        if (provider != "openai" && provider != "anthropic" && provider != "google")
+            throw std::runtime_error("Keychain requires an official openai, anthropic or google provider.");
+        if (!host_.preferences.delete_provider_key || !host_.preferences.change_model_preference)
+            throw std::runtime_error("System credential store is unavailable on this host.");
+        const auto store = host_.preferences.keychain_name.empty()
+                               ? std::string("system credential store")
+                               : host_.preferences.keychain_name;
+        host_.preferences.delete_provider_key(provider);
+        host_.preferences.change_model_preference("unkeychain", provider, {});
+        print(stderr, "Removed " + std::string(provider) + " API key from " + store + ".\n");
+        break;
+    }
     case CommandId::Doctor: models_->doctor_command(argument); break;
     case CommandId::Config:
     case CommandId::Permissions: settings_command(verb, argument); break;
@@ -51,7 +72,7 @@ Conversation::CommandEffect Conversation::dispatch_command(std::string_view comm
     case CommandId::Plan: plan_command(argument, stream); break;
     case CommandId::Checks:
         no_args();
-        if (host_.verification_commands) print(stderr, format_checks(host_.verification_commands()));
+        if (host_.workspace.verification_commands) print(stderr, format_checks(host_.workspace.verification_commands()));
         break;
     case CommandId::Review: review_command(argument, stream); break;
     case CommandId::Changes: changes_command(argument); break;
@@ -59,14 +80,17 @@ Conversation::CommandEffect Conversation::dispatch_command(std::string_view comm
     case CommandId::Preview: preview_command(argument); break;
     case CommandId::View: display_.view(argument); break;
     case CommandId::Skill: skill_command(argument); break;
+    case CommandId::Agent: agent_command(argument); break;
     case CommandId::Attach: attach_command(argument); break;
+    case CommandId::Paste: no_args(); paste_command(); break;
+    case CommandId::EditPrompt: edit_prompt_command(argument); break;
     case CommandId::Mcp:
         no_args();
-        print(stderr, host_.list_mcp ? host_.list_mcp() : "No MCP servers connected.\n");
+        print(stderr, host_.extensions.list_mcp ? host_.extensions.list_mcp() : "No MCP servers connected.\n");
         break;
     case CommandId::Lsp:
         no_args();
-        print(stderr, host_.list_lsp ? host_.list_lsp() : "No LSP servers connected.\n");
+        print(stderr, host_.extensions.list_lsp ? host_.extensions.list_lsp() : "No LSP servers connected.\n");
         break;
     case CommandId::Jobs: jobs_command(argument); break;
     case CommandId::Checkpoints:
@@ -94,14 +118,22 @@ Conversation::CommandEffect Conversation::dispatch_command(std::string_view comm
     }
     case CommandId::Skills: {
         if (!argument.empty()) throw std::runtime_error("Use /skills without arguments.");
-        print(stderr, host_.list_skills ? host_.list_skills(active_skills_) : "No skills available.\n");
+        print(stderr, host_.extensions.list_skills ? host_.extensions.list_skills(active_skills_) : "No skills available.\n");
+        break;
+    }
+    case CommandId::Agents: {
+        if (!argument.empty()) throw std::runtime_error("Use /agents without arguments.");
+        print(stderr, host_.extensions.list_agents ? host_.extensions.list_agents(active_agent_) : "No custom agents discovered.\n");
         break;
     }
     case CommandId::Clear:
         no_args();
         runtime_.clear();
-        reset_session_views();
-        print(stderr, "History cleared. Autosave off.\n");
+        if (durable_) open(automatic_session_name(), true);
+        else {
+            reset_session_views();
+            print(stderr, "History cleared. Autosave off.\n");
+        }
         return CommandEffect::ClearHistory;
     case CommandId::Rewind:
         rewind_command(argument);
@@ -119,7 +151,7 @@ Conversation::CommandEffect Conversation::dispatch_command(std::string_view comm
     case CommandId::Budget:
         no_args();
         print(stderr, format_budget(runtime_.run_usage(), runtime_.models().limits(), runtime_.max_steps()));
-        if (host_.web) print(stderr, host_.web->search_usage());
+        if (host_.permissions.web) print(stderr, host_.permissions.web->search_usage());
         break;
     case CommandId::Exit: no_args(); return CommandEffect::Exit;
     case CommandId::Recall: break;

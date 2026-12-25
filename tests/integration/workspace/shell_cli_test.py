@@ -58,9 +58,9 @@ def test_shell(mint, root, server):
             key = "mint-edit-shell-v1" if "--edit" in options else "mint-shell-v1"
             assert first["prompt_cache_key"] == key
             params = tools["run_command"]["parameters"]
-            assert set(params["required"]) == {"command", "timeout_seconds"}
+            assert set(params["required"]) == {"command", "timeout_seconds", "cwd"}
             timeout = params["properties"]["timeout_seconds"]
-            assert timeout["minimum"] == 1 and timeout["maximum"] == 120
+            assert timeout["minimum"] == 1 and timeout["maximum"] == 600
         for field in ("instructions", "tools", "prompt_cache_key"):
             assert first[field] == second[field]
         return check_replay(first["input"], second["input"], items)
@@ -80,9 +80,9 @@ def test_shell(mint, root, server):
     assert invoke([append], options=("--resume", "verify"))["append"].startswith("Tool error:")
     assert marker.read_text() == "x"
 
-    invalid = [shell("low", "true", 0), shell("high", "true", 121)]
+    invalid = [shell("low", "true", 0), shell("high", "true", 601)]
     invalid.extend(shell(f"bad{i}", cmd) for i, cmd in enumerate(
-        ["true\ntrue", " ", "x" * 1025, "printf \x00", "echo\tok", "echo \x1b[2J", "echo \u202eabc"]))
+        ["true\rtrue", " ", "x" * 16385, "printf \x00", "echo \x1b[2J", "echo \u202eabc"]))
     assert all(text.startswith("Tool error:") for text in invoke(invalid).values())
 
     # Invalid bytes and a split multibyte character must not break the next JSON request.
@@ -200,6 +200,13 @@ def test_shell(mint, root, server):
             send_line(master, command)
             return read_until(master)
 
+        def shortcut(choice, command="printf test"):
+            send_line(master, "!" + command)
+            prompt = read_until(master, "Run this command? [run/N] ")
+            assert "this exact local ! command" in prompt, prompt
+            send_line(master, choice)
+            return read_until(master)
+
         def run(question, choice=None):
             server.calls, server.replies = [], [completed(shell("check", "printf test")), completed(MESSAGE)]
             send_line(master, question)
@@ -215,12 +222,34 @@ def test_shell(mint, root, server):
         run("second", "a")
         run("third")
         assert "commands=1" in local("/permissions")
+        assert "declined" in shortcut("n")
         send_line(master, "/jobs run printf test")
         assert "this exact background command" in read_until(master, "Run this command? [run/N] ")
         send_line(master, "n")
         read_until(master)
         assert "commands=0" in local("/permissions reset")
-        run("last", "n")
+
+        # Local shell grants never apply to the model, including the same command text.
+        # 即使命令文本完全相同，本地 Shell 授权也不应传给模型。
+        assert "Exit code: 0" in shortcut("t")
+        assert "Exit code: 0" in shortcut("a")
+        assert "Exit code: 0" in local("!printf test")
+        rights = local("/permissions")
+        assert "commands=0" in rights and "local=1" in rights, rights
+        run("still requires approval", "n")
+        assert "local=0" in local("/permissions reset")
+        assert "declined" in shortcut("n")
+
+        # Large local output stays out of the model's spill archive.
+        # 本地大段输出不进入模型可访问的输出归档。
+        out = shortcut("run", "printf '%09000d' 0")
+        assert "output truncated" in out and "spill_id" not in out, out
+        server.calls = []
+        server.replies = [completed(call("private", "read_spill", id="spill-1", offset=0, limit=256)),
+                          completed(MESSAGE)]
+        local("read a missing spill")
+        assert len(server.calls) == 2 and not server.replies, server.calls
+        assert "Unknown or expired spill ID" in str(server.calls[-1][2]["input"])
         send_line(master, "/exit")
         proc.communicate(timeout=5)
         assert proc.returncode == 0

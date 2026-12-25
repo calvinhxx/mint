@@ -23,6 +23,7 @@ const char* action_name(CliAction action) noexcept {
     case CliAction::Version: return "version";
     case CliAction::Instructions: return "instructions";
     case CliAction::Sessions: return "sessions";
+    case CliAction::TaskStatus: return "task_status";
     case CliAction::Skills: return "skills";
     case CliAction::Checks: return "checks";
     case CliAction::Models: return "models";

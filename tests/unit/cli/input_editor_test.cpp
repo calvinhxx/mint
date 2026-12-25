@@ -26,6 +26,14 @@ void completion() {
         check(editor.handle({Key::Enter}) == Action::Submit);
     }
     editor.handle({Key::Clear});
+    editor.handle({Key::Text, "/ex"});
+    check(editor.suggestions().size() == 2 && editor.suggestions()[0].name == "/exit");
+    check(editor.handle({Key::Tab}) == Action::Edit && editor.text() == "/exit");
+    check(editor.handle({Key::Enter}) == Action::Submit);
+    editor.handle({Key::Clear});
+    editor.handle({Key::Text, "/exp"});
+    check(editor.handle({Key::Tab}) == Action::Edit && editor.text() == "/export ");
+    editor.handle({Key::Clear});
     editor.handle({Key::Text, " /mo"});
     check(editor.suggestions().size() == 2 && editor.suggestions()[0].name == "/model");
     editor.handle({Key::Up});
@@ -162,6 +170,15 @@ void multiline() {
     check(editor.too_long() && editor.text() == "keep");
     editor.handle({Key::Paste, "\x1b[2J"});
     check(editor.text() == "keep");
+    editor.handle({Key::Clear});
+    editor.handle({Key::Text, "/mo"});
+    check(!editor.suggestions().empty());
+    check(editor.handle({Key::ExternalEditor}) == Action::ExternalEditor);
+    editor.handle({Key::Paste, std::string(console::max_input, 'a')});
+    check(editor.too_long());
+    editor.set_text("updated\nprompt");
+    check(editor.text() == "updated\nprompt" && editor.cursor() == editor.text().size() &&
+          editor.suggestions().empty() && !editor.too_long());
 }
 } // namespace（匿名命名空间）
 

@@ -113,7 +113,8 @@ Conversation::CommandEffect Conversation::timeline_command(std::string_view argu
     add(Action::Inspect, "Read question and answer");
     if (linked) add(Action::Diff, "View checkpoint #" + std::to_string(selected->id));
     add(Action::Chat, "Rewind chat before #" + n + " · keep files");
-    if (linked && host_.approve_undo && !planning()) {
+    if (linked && host_.permissions.approve_undo &&
+        (!host_.permissions.capability_enabled || host_.permissions.capability_enabled("edit")) && !planning()) {
         add(Action::Files, "Preview undo for this checkpoint · keep chat");
         // Combined recovery only covers an unambiguous latest pair. Older files may overlap.
         // 联合恢复仅处理明确关联的最新一轮，避免旧文件与后续改动重叠。
@@ -139,7 +140,7 @@ Conversation::CommandEffect Conversation::timeline_command(std::string_view argu
         console::TurnInterrupt guard;
         const auto id = selected->id;
         const auto original = runtime_.state().name;
-        print(stderr, runtime_.undo(id, host_.approve_undo, console::TurnInterrupt::cancelled));
+        print(stderr, runtime_.undo(id, host_.permissions.approve_undo, console::TurnInterrupt::cancelled));
         if (op != Action::Both) break;
         const auto after = checkpoints->archive();
         if (runtime_.state().requires_resume || original != runtime_.state().name ||

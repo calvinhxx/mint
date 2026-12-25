@@ -34,7 +34,7 @@ public:
     void doctor_command(std::string_view argument);
 
 private:
-    const ModelCatalog* load_catalog(const std::string& provider, bool refresh);
+    std::shared_ptr<const ModelCatalog> load_catalog(const std::string& provider, bool refresh);
     ReasoningEffort preferred_effort(const std::string& provider, const ModelProfile& model) const;
     static std::optional<ReasoningEffort> choose_effort(const ModelProfile& model, ReasoningEffort initial);
     void remember_effort(const std::string& provider, ReasoningEffort effort);
@@ -46,7 +46,7 @@ private:
     ReasoningEffort effort_ = ReasoningEffort::Default;
     std::map<std::pair<std::string, std::string>, ReasoningEffort> efforts_;
     struct CachedCatalog {
-        std::unique_ptr<ModelCatalog> data;
+        std::shared_ptr<const ModelCatalog> data;
         std::chrono::steady_clock::time_point expires{};
         bool failed = false;
     };

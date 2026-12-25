@@ -4,15 +4,58 @@
 
 from contextlib import contextmanager
 import json
+import os
+from pathlib import Path
+import tempfile
 
-from .fixtures import UNDO_PROMPT, checkpoint_env
+from .fixtures import UNDO_PROMPT, checkpoint_env, local_command
 from support.approvals import EDIT, NEW, OLD, approval_process, preview
+from support.cli import run_cli
 from support.loopback import run_scripted
 from support.responses import MESSAGE, call, completed
 from support.terminal import read_until, send_line
 
 CREATE = call("create", "create_file", path="new.txt", content="created by Mint\n")
 SECOND = call("second", "edit_file", path="note.txt", old_text=NEW, new_text="later")
+
+
+def test_workspace_filesystem(mint, root, server):
+    # Keep private session data on the native filesystem when testing a mounted checkout.
+    # 测试挂载盘上的工作区时，将私有会话数据保留在本机文件系统。
+    env = checkpoint_env(root, server)
+    parent = os.environ.get("MINT_TEST_WORKSPACE_PARENT") or root
+    with tempfile.TemporaryDirectory(dir=parent) as folder:
+        project = Path(folder).resolve()
+        note = project / "中文 空格.txt"
+        original = "alpha\r\n第二行\r\n".encode()
+        changed = original.replace(b"alpha", b"beta")
+        read = call("read", "read_file", path=note.name)
+        edit = call("edit", "edit_file", path=note.name, old_text="alpha", new_text="beta")
+        for session in ("restore", "replaced"):
+            note.write_bytes(original)
+            result = run_cli(mint, project, server, "--session", session, "--json", "--edit",
+                             "--permission-mode", "auto-edit", "edit", env=env,
+                             replies=[completed(read), completed(edit), completed(MESSAGE)])
+            assert result.returncode == 0 and note.read_bytes() == changed, result
+            saved = json.loads(result.stdout.splitlines()[-1])
+            assert saved["checkpoint_id"] == 1 and saved["saved_revision"] > 0, saved
+            if session == "replaced":
+                # Equal content in a different file must never authorize undo.
+                # 替换后的文件即便内容相同，也不能据此授权撤销。
+                replacement = project / "replacement"
+                replacement.write_bytes(changed)
+                replacement.replace(note)
+            with approval_process([mint, "--edit", "--resume", session], project, env) as (master, process):
+                read_until(master)
+                reply = "undo" if session == "restore" else None
+                output = local_command(master, server, "/undo", reply)
+                if session == "restore":
+                    assert "Undid checkpoint #1" in output and note.read_bytes() == original, output
+                else:
+                    assert "Undo blocked" in output and note.read_bytes() == changed, output
+                send_line(master, "/exit")
+                process.communicate(timeout=5)
+                assert process.returncode == 0
 
 
 def test_checkpoint_resume(mint, root, server):
@@ -60,6 +103,23 @@ def test_checkpoint_resume(mint, root, server):
             stdout, _ = process.communicate(timeout=5)
             assert process.returncode == 0 and b"private-user-line" not in stdout
             assert len(server.calls) == count
+
+    # A mixed checkpoint preserves both explicitly requested dot paths through restart and undo.
+    # 混合检查点应在重启和撤销时保留两个显式指定的点路径。
+    ignore = project / ".gitignore"
+    ignore.write_bytes(b"old-output/\r\n")
+    workflow = project / ".github/workflows/ci.yml"
+    workflow.parent.mkdir(parents=True)
+    change_ignore = call("ignore", "edit_file", path=".gitignore", old_text="old-output/", new_text="new-output/")
+    add_ci = call("ci", "create_file", path=".github/workflows/ci.yml", content="name: ci\n")
+    with chat("--edit", "--session", "dotfiles") as submit:
+        assert "Checkpoint #1" in submit("update project files", EDIT, change_ignore, add_ci)
+    assert ignore.read_bytes() == b"new-output/\r\n" and workflow.read_bytes() == b"name: ci\n"
+    with chat("--edit", "--resume", "dotfiles") as submit:
+        diff = submit("/diff")
+        assert "+++ b/.gitignore" in diff and "+++ b/.github/workflows/ci.yml" in diff, diff
+        assert "Undid checkpoint #1" in submit("/undo", confirm_undo=True)
+    assert note.read_bytes() == original and ignore.read_bytes() == b"old-output/\r\n" and not workflow.exists()
 
     # A failed first turn may leave approved edits without a single completed exchange.
     # 首轮推理失败时，即使没有已完成的问答，也要能在重启后撤销已批准的编辑。
@@ -183,4 +243,5 @@ def test_checkpoint_resume(mint, root, server):
 
 
 if __name__ == "__main__":
+    run_scripted(test_workspace_filesystem)
     run_scripted(test_checkpoint_resume)

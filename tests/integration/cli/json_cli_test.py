@@ -6,7 +6,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import subprocess
 
-from support.cli import responses_env, run_cli
+from support.cli import isolated_env, responses_env, run_cli
 from support.loopback import run_scripted, serving
 from support.responses import CALL, KEY, MESSAGE, REASONING, answer, answer_body, call, completed
 
@@ -55,6 +55,60 @@ def test_json_cli(mint, root, server):
     assert final["budget"]["requests"] == 2 and final["budget"]["nano_usd"] == 1860000
     assert final["run"]["limit_nano_usd"] == 50000000
     assert final["run"]["remaining_nano_usd"] == 48140000
+
+    # A client must be able to resume the original auto-session even after a newer one was created.
+    # 即使已创建更新的自动会话，客户端也必须能恢复原来的会话。
+    def saved(*args):
+        result = run("--json", *args, replies=[answer("ok")])
+        assert result.returncode == 0, result
+        return parse_jsonl(result.stdout)[-1]
+
+    first = saved("--auto-session", "first task")
+    other = saved("--auto-session", "other task")
+    assert first["session"].startswith("auto-") and first["session"] != other["session"]
+    resumed = saved("--resume", first["session"], "continue")
+    assert resumed["session"] == first["session"] and resumed["saved_revision"] > first["saved_revision"]
+    history = json.dumps(server.calls[0][2]["input"])
+    assert "first task" in history and "other task" not in history
+
+    # A generated durable session can be inspected offline without opening a provider or publishing edits.
+    # 自动命名的持久化会话可离线查看，无需配置模型服务或发布编辑。
+    durable_home = root / "durable-home"
+    durable_home.mkdir(mode=0o700)
+    storage = {"MINT_HOME": str(durable_home)}
+    interrupted = run("--durable", "--plan", "--json", secret_prompt, extra_env=storage,
+                      replies=[completed(CALL), (503, {})])
+    assert interrupted.returncode == 1 and not interrupted.stderr, interrupted
+    paused = parse_jsonl(interrupted.stdout)[-1]
+    name = paused["session"]
+    assert paused["task_paused"] and name.startswith("auto-") and paused["saved_revision"] > 0, paused
+    snapshot, = (durable_home / "sessions").rglob("*.json")
+    before = snapshot.read_bytes()
+    assert json.loads(before)["paused_task"]["question"] == secret_prompt and secret_file.encode() not in before
+
+    def inspect(*flags):
+        env = isolated_env(root, MINT_PROVIDER="invalid-provider", **storage)
+        inspected = run_cli(mint, root, server, "--resume", name, "--task-status", *flags, env=env)
+        assert inspected.returncode == 0 and not inspected.stderr and name in inspected.stdout, inspected
+        for private in (KEY, secret_prompt, secret_file, "note.txt"):
+            assert private not in inspected.stdout
+        return inspected.stdout
+
+    assert "Durable recovery point" in inspect()
+    status, = parse_jsonl(inspect("--json"))
+    assert status["task_paused"] and status["durable"] and status["workers"] == [], status
+    assert status["revision"] == paused["saved_revision"] and snapshot.read_bytes() == before
+    # Continue the saved plan without launching newly configured external servers or command hooks.
+    # 续跑已保存的计划时，不应启动新配置的外部服务或命令钩子。
+    (durable_home / "settings.json").write_text(json.dumps({
+        "hooks": {"pre_turn": "exit 1"},
+        "mcp_servers": {"unused": {"command": ["mint-nonexistent-test-server"], "allowed_tools": ["inspect"]}},
+    }), encoding="utf-8")
+    continued = run("--json", "--resume", name, "--continue", extra_env=storage, replies=[answer("recovered")])
+    assert continued.returncode == 0 and parse_jsonl(continued.stdout)[-1]["answer"] == "recovered", continued
+    assert "Plan mode" in server.calls[0][2]["instructions"]
+    done, = parse_jsonl(inspect("--json"))
+    assert not done["task_paused"] and done["workers"] == [] and done["revision"] > status["revision"], done
 
     # Piped stdin works with --json and preserves UTF-8 and escaped newlines.
     # 管道输入配合 --json 正常工作，并正确转义换行和 UTF-8 内容。
@@ -193,9 +247,11 @@ def test_json_cli(mint, root, server):
     deny_edit = call("e2", "edit_file", path="locked.txt", old_text="keep", new_text="bad")
     help_text = run("--help").stdout
     if "mint --edit " in help_text:
-        auto_edit = run("--json", "--edit", "--permission-mode", "auto-edit", "edit files",
+        auto_edit = run("--json", "--edit", "--session", "edits", "--permission-mode", "auto-edit", "edit files",
                         replies=[completed(multi_call, deny_edit), answer("edited")], extra_env=perm_env)
         assert auto_edit.returncode == 0, auto_edit
+        saved_edit = parse_jsonl(auto_edit.stdout)[-1]
+        assert saved_edit["checkpoint_id"] == 1 and saved_edit["saved_revision"] > 0
         assert (root / "target.txt").read_text(encoding="utf-8") == "ALPHA\nBETA\n"
         assert (root / "locked.txt").read_text(encoding="utf-8") == "keep\n"
         assert "deny rule" in json.dumps(server.calls[1][2]["input"])

@@ -8,8 +8,10 @@
 #include "output/status_text.h"
 #include "runtime/agent_runtime.h"
 
+#include <cstdlib>
 #include <exception>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <utility>
 
@@ -27,50 +29,83 @@ bool Conversation::ask_json(std::string question, bool stream, bool expand_menti
 }
 
 std::string Conversation::prepare_turn(std::string& question, TurnOptions& options, bool expand_mentions, Output output) {
-    if (options.plan_only(runtime_.state().session) && host_.run_hook)
+    const auto& state = runtime_.state();
+    const auto& paused = state.session.paused();
+    options.durable = durable_ || (options.mode == TaskMode::Continue && paused && paused->durable);
+    if (options.durable) {
+        if (state.name.empty()) return "Durable tasks need a named session. Use /save NAME first.";
+        if (!draft_.attachments.empty()) return "Use /attach clear before continuing a durable task.";
+        if (host_.extensions.validate_output) return "Resume the durable task without --output-schema.";
+        if (options.mode != TaskMode::Continue && paused && paused->durable)
+            return "Use /continue, /continue clear or /new before starting another durable task.";
+        if (question.size() > PausedTask::max_question) return "Durable tasks require a prompt of at most 8192 UTF-8 bytes.";
+    }
+    if (options.plan_only(runtime_.state().session) && host_.extensions.run_hook)
         return "Plan mode requires a session without command hooks.";
-    options.validate_output = host_.validate_output;
-    options.output_repair_attempts = host_.validate_output ? 1 : 0;
-    options.output_schema_json = host_.output_schema_json;
+    options.validate_output = host_.extensions.validate_output;
+    options.output_repair_attempts = host_.extensions.validate_output ? 1 : 0;
+    options.output_schema_json = host_.extensions.output_schema_json;
     options.reasoning_effort = models_->effort();
+    if (host_.permissions.capability_enabled) {
+        options.allow_write_tools = host_.permissions.capability_enabled("edit");
+        options.allow_command_tools = host_.permissions.capability_enabled("shell");
+    }
     if (history_limit_) options.history_limit = *history_limit_;
     options.include_summary = !history_limit_.has_value();
     options.semantic_summary = semantic_summary_ && options.include_summary;
     try {
         // Only inspect freshly typed prompts, before expanding mentions, reviews or project files.
         // 只解析用户本次直接提交的提示词，在展开引用、审查内容和项目文件之前完成。
-        if ((expand_mentions || host_.serving) && options.mode != TaskMode::Continue)
+        if ((expand_mentions || host_.permissions.serving) && options.mode != TaskMode::Continue)
             prepare_links(question, options);
-        if (expand_mentions && host_.expand_mentions)
-            question = host_.expand_mentions(question, options.cancelled);
-        if (!active_skills_.empty() && host_.build_skill_instructions)
-            options.skill_instructions = host_.build_skill_instructions(active_skills_);
+        if (expand_mentions && host_.workspace.expand_mentions)
+            question = host_.workspace.expand_mentions(question, options.cancelled);
+        if (!active_skills_.empty() && host_.extensions.build_skill_instructions)
+            options.skill_instructions = host_.extensions.build_skill_instructions(active_skills_);
+        // Provide progressive skill discovery and on-demand body loading only for unactivated skills.
+        // 仅在存在未激活技能时提供渐进式技能目录与按需加载回调。
+        if (host_.extensions.discover_skill_catalog)
+            options.skill_catalog = host_.extensions.discover_skill_catalog(active_skills_);
+        if (!options.skill_catalog.empty() && host_.extensions.load_skill_text)
+            options.load_skill = host_.extensions.load_skill_text;
+        // Pass discovered custom agent profiles and load the active profile if selected.
+        // 传递已发现的自定义代理配置，并在指定时加载当前激活的代理。
+        if (host_.extensions.discover_agent_profiles)
+            options.agent_profiles = host_.extensions.discover_agent_profiles();
+        if (!active_agent_.empty() && host_.extensions.load_agent_profile)
+            options.active_agent = host_.extensions.load_agent_profile(active_agent_);
     } catch (const std::exception& error) {
         return std::string(error.what()) + " Question not sent.";
     }
-    if (host_.run_hook) {
+    if (host_.extensions.run_hook) {
         try {
-            const auto blocked = host_.run_hook("pre_turn", runtime_.models().primary().model,
-                                                runtime_.state().name, {}, {}, options.cancelled);
-            if (blocked) return "Blocked by pre_turn hook: " + *blocked;
+            const auto decision = host_.extensions.run_hook("pre_turn", runtime_.models().primary().model,
+                                                            runtime_.state().name, {}, {}, options.cancelled);
+            if (decision.block)
+                return "Blocked by pre_turn hook: " +
+                       (decision.reason.empty() ? std::string("denied.") : decision.reason);
+            options.hook_system_message = decision.system_message;
         } catch (const std::exception& error) {
             return std::string("pre_turn hook failed: ") + error.what();
         }
-        if (host_.has_pre_tool_hook) {
-            options.pre_tool = [this, cancelled = options.cancelled](const ToolCall& call) {
-                return host_.run_hook("pre_tool", runtime_.models().primary().model,
-                                      runtime_.state().name, call.name,
-                                      format_tool_arguments_json(call.arguments), cancelled);
+        if (host_.extensions.has_pre_tool_hook) {
+            options.pre_tool = [this, cancelled = options.cancelled](const ToolCall& call) -> std::optional<std::string> {
+                const auto decision = host_.extensions.run_hook("pre_tool", runtime_.models().primary().model,
+                                                                runtime_.state().name, call.name,
+                                                                format_tool_arguments_json(call.arguments), cancelled);
+                if (!decision.block) return std::nullopt;
+                return decision.reason.empty() ? std::string("blocked by pre_tool hook.") : decision.reason;
             };
         }
-        if (host_.has_post_tool_hook) {
+        if (host_.extensions.has_post_tool_hook) {
             options.post_tool = [this, output, cancelled = options.cancelled](const ToolCall& call, const ToolResult&) {
                 try {
-                    const auto warning = host_.run_hook("post_tool", runtime_.models().primary().model,
-                                                        runtime_.state().name, call.name,
-                                                        format_tool_arguments_json(call.arguments), cancelled);
-                    if (warning && output == Output::Terminal)
-                        print(stderr, "mint: post_tool hook warning: " + *warning + "\n");
+                    const auto decision = host_.extensions.run_hook("post_tool", runtime_.models().primary().model,
+                                                                    runtime_.state().name, call.name,
+                                                                    format_tool_arguments_json(call.arguments), cancelled);
+                    if ((decision.block || !decision.reason.empty()) && output == Output::Terminal)
+                        print(stderr, "mint: post_tool hook warning: " +
+                                      (decision.reason.empty() ? std::string("non-zero exit.") : decision.reason) + "\n");
                 } catch (const std::exception& error) {
                     if (output == Output::Terminal)
                         print(stderr, std::string("mint: post_tool hook error: ") + error.what() + "\n");
@@ -78,6 +113,12 @@ std::string Conversation::prepare_turn(std::string& question, TurnOptions& optio
                     if (output == Output::Terminal)
                         print(stderr, "mint: post_tool hook failed.\n");
                 }
+            };
+        }
+        if (host_.extensions.has_stop_hook) {
+            options.stop_hook = [this, cancelled = options.cancelled](std::string_view draft) -> HookDecision {
+                return host_.extensions.run_hook("stop", runtime_.models().primary().model,
+                                                 runtime_.state().name, draft, {}, cancelled);
             };
         }
     }
@@ -100,17 +141,20 @@ bool Conversation::run_turn(std::string question, bool stream, bool expand_menti
     // Serve mode runs turns on a worker thread; avoid mutating the process-global SIGINT handler.
     // 服务模式在工作线程执行轮次，避免修改进程全局的 SIGINT 处理器。
     std::optional<console::TurnInterrupt> guard;
-    const bool check_interrupt = !host_.serving;
+    const bool check_interrupt = !host_.permissions.serving;
     if (check_interrupt) guard.emplace();
-    const bool json = output == Output::Json;
-    TurnInput inbox(draft_.followups);
+    const bool json = output != Output::Terminal;
     const bool listen = interactive_queue_ && !json;
+    TurnOptions options;
+    // Bind controls to this turn's board before polling any input, including during prompt preparation.
+    // 首次轮询输入前即绑定本轮看板，准备提示词时也不会误操作上一轮的任务。
+    if (listen) options.task_board = std::make_shared<TaskBoard>();
+    TurnInput inbox(draft_.followups, listen ? &display_.screen() : nullptr, options.task_board.get());
     const auto drop_followups = [&] {
         if (draft_.followups.empty()) return;
         draft_.followups.clear();
         print(stderr, "\nFollow-ups dropped. Review this turn before continuing.\n");
     };
-    TurnOptions options;
     options.cancelled = [check_interrupt, stop = std::move(cancelled), listen, &inbox] {
         return (check_interrupt && console::TurnInterrupt::cancelled()) || (stop && stop()) ||
                (listen && inbox.poll());
@@ -127,13 +171,14 @@ bool Conversation::run_turn(std::string question, bool stream, bool expand_menti
         };
     }
     options.mode = mode;
-    if (host_.validate_output || (!expand_mentions && mode != TaskMode::Approve))
+    if (host_.extensions.validate_output || (!expand_mentions && mode != TaskMode::Approve))
         options.recovery_prompt = "";
     else if (expand_mentions && question.find('@') != question.npos)
         options.recovery_prompt = question;
     if (auto error = prepare_turn(question, options, expand_mentions, output); !error.empty()) {
         if (listen) drop_followups();
-        if (json) write_json_line(stdout, format_json_error(error, request_id));
+        if (output == Output::JsonRpc) write_json_line(stdout, format_jsonrpc_error(request_id, -32603, error));
+        else if (json) write_json_line(stdout, format_json_error(error, request_id));
         else print(stderr, "mint: " + error + "\n");
         return false;
     }
@@ -174,10 +219,7 @@ bool Conversation::run_turn(std::string question, bool stream, bool expand_menti
                    runtime_.state().requires_resume || runtime_.state().session.awaiting_approval())) {
         drop_followups();
     }
-    if (json) {
-        write_json_line(stdout, format_json_result(result, runtime_.last_usage(), runtime_.run_usage(),
-                                                   runtime_.models().primary().model, request_id));
-    } else present(result);
+    if (!json) present(result);
     if (show_trace_) trace_command({});
     post_turn(result, output);
     if (listen && !draft_.followups.empty()) {
@@ -189,6 +231,10 @@ bool Conversation::run_turn(std::string question, bool stream, bool expand_menti
     }
     if (listen && inbox.pending_guidance())
         print(stderr, "The turn ended before guidance could be applied. Send it as a new prompt.\n");
+    // Stream flat events, then emit the actual runtime result exactly once in the requested envelope.
+    // 过程事件保持扁平格式，最后按请求的封装格式仅发送一次运行时真实结果。
+    if (json) write_json_line(stdout, format_json_result(result, runtime_.last_usage(), runtime_.run_usage(),
+                                runtime_.models().primary().model, request_id, output == Output::JsonRpc));
     return result.status == TurnStatus::Completed;
 }
 
@@ -199,16 +245,21 @@ void Conversation::present(const TurnResult& result) {
         display_.discard();
         print(stderr, result.status == TurnStatus::Cancelled ? "Cancelled.\n" : "mint: " + result.error + '\n');
     }
-    if (result.connection_failed)
+    if (result.connection_failed) {
         print(stderr, "Check the main endpoint with /doctor network or mint --doctor network.\n");
+        if (std::getenv("WSL_DISTRO_NAME")) print(stderr, wsl_proxy_hint);
+    }
     if (result.task_paused)
         print(stderr, "Task paused. Inspect /continue show. /continue starts a new budgeted turn.\n");
     if (result.answered() && runtime_.state().session.awaiting_approval())
         print(stderr, "Plan ready. Review with /plan, run with /plan approve or leave with /plan off.\n");
     display_.finish_plan(runtime_.state().session.plan(), result.answered());
+    if (const auto& merge = result.worker_merge; merge && merge->accepted)
+        print(stderr, "Worker merge  " + std::to_string(merge->files) + " files accepted" +
+                      (merge->verified ? "  verification passed\n" : "  no verification command\n"));
     if (!result.file_report.empty()) {
         print(stderr, result.file_report);
-        if (host_.approve_undo && runtime_.state().name.empty() && runtime_.checkpoints() &&
+        if (host_.permissions.approve_undo && runtime_.state().name.empty() && runtime_.checkpoints() &&
             !runtime_.checkpoints()->empty())
             print(stderr, "Checkpoints are in memory. /save NAME stores file snapshots locally in plain text.\n");
     }
@@ -221,11 +272,13 @@ void Conversation::present(const TurnResult& result) {
 }
 
 void Conversation::post_turn(const TurnResult& result, Output output) const {
-    if (!host_.run_hook) return;
+    if (!host_.extensions.run_hook) return;
     try {
-        const auto warning = host_.run_hook("post_turn", runtime_.models().primary().model,
-                                            runtime_.state().name, turn_status_text(result.status), {}, {});
-        if (warning && output == Output::Terminal) print(stderr, "mint: post_turn hook warning: " + *warning + "\n");
+        const auto decision = host_.extensions.run_hook("post_turn", runtime_.models().primary().model,
+                                                        runtime_.state().name, turn_status_text(result.status), {}, {});
+        if ((decision.block || !decision.reason.empty()) && output == Output::Terminal)
+            print(stderr, "mint: post_turn hook warning: " +
+                          (decision.reason.empty() ? std::string("non-zero exit.") : decision.reason) + "\n");
     } catch (const std::exception& error) {
         if (output == Output::Terminal) print(stderr, std::string("mint: post_turn hook error: ") + error.what() + "\n");
     } catch (...) {

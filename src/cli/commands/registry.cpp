@@ -11,10 +11,12 @@ std::span<const SlashCommand> slash_commands() {
             {CommandId::Help, "/help", "Show help"},
             {CommandId::Permissions, "/permissions", "Show permissions, rule counts and session grants"},
             {CommandId::Permissions, "/permissions reset", "Revoke temporary grants and keep configured rules"},
+            {CommandId::Permissions, "/permissions mode", "Set approval mode (ask|auto-edit|rules|yolo)", "MODE", true},
             {CommandId::Config, "/config", "Show effective configuration and sources offline"},
             {CommandId::Model, "/model", "Pick provider, model and reasoning effort (←/→ toggles snapshots)"},
             {CommandId::Providers, "/providers", "Check available provider settings offline"},
             {CommandId::Connect, "/connect", "Show offline provider setup (never enter a key here)"},
+            {CommandId::Disconnect, "/disconnect", "Remove a stored provider key from the system credential store", "PROVIDER keychain"},
             {CommandId::Models, "/models", "Show configured models and rates"},
             {CommandId::Models, "/models list", "List models for the current or named provider"},
             {CommandId::Models, "/models refresh", "Refresh provider models and public metadata"},
@@ -29,6 +31,7 @@ std::span<const SlashCommand> slash_commands() {
             {CommandId::Sessions, "/sessions rename", "Change this session's display title, keeping its ID", "TITLE"},
             {CommandId::Sessions, "/sessions search", "Search saved sessions by name for this endpoint", "TEXT"},
             {CommandId::Sessions, "/sessions delete", "Delete an inactive saved session", "NAME"},
+            {CommandId::Exit, "/exit", "Quit"},
             {CommandId::Export, "/export", "Export chat to a new Markdown file", "PATH", true},
             {CommandId::Resume, "/resume", "Pick or load a session for this endpoint", "[NAME]"},
             {CommandId::Timeline, "/timeline", "Browse exchanges, code snapshots and recovery actions", "[N]"},
@@ -46,7 +49,7 @@ std::span<const SlashCommand> slash_commands() {
             {CommandId::Plan, "/plan off", "Exit plan mode without running changes"},
             {CommandId::Plan, "/plan clear", "Clear the plan and keep chat history"},
             {CommandId::Continue, "/continue", "Resume paused work with a fresh turn budget"},
-            {CommandId::Continue, "/continue show", "Show the paused task locally"},
+            {CommandId::Continue, "/continue show", "Show the paused task and worker progress locally"},
             {CommandId::Continue, "/continue clear", "Drop the paused task without reverting files"},
             {CommandId::Instructions, "/instructions", "Check AGENTS.md chain for the next question"},
             {CommandId::Instructions, "/instructions show", "Preview active rules or a relative path"},
@@ -75,6 +78,7 @@ std::span<const SlashCommand> slash_commands() {
             {CommandId::Trace, "/trace clear", "Clear traces and keep chat and usage"},
         };
         if constexpr (build::edit) {
+            items.push_back({CommandId::Permissions, "/permissions edit", "Enable or disable file edits (on|off)", "STATE", true});
             items.push_back({CommandId::Changes, "/changes", "Review files changed in this session"});
             items.push_back({CommandId::Changes, "/changes pick", "Choose a file, view its diff and preview undo"});
             items.push_back({CommandId::Changes, "/changes all", "Inspect all files in a checkpoint", "[ID]"});
@@ -86,6 +90,7 @@ std::span<const SlashCommand> slash_commands() {
             items.push_back({CommandId::Undo, "/undo", "Preview undo for a checkpoint (default latest)", {}, true});
         }
         if constexpr (build::shell) {
+            items.push_back({CommandId::Permissions, "/permissions shell", "Enable or disable shell commands (on|off)", "STATE", true});
             items.push_back({CommandId::Changes, "/changes git", "Inspect the local Git diff", "[BASE]"});
             items.push_back({CommandId::Review, "/review", "Review local Git changes (optional BASE)"});
             items.push_back({CommandId::Review, "/review preview", "Print bounded Git status and diff offline"});
@@ -99,9 +104,17 @@ std::span<const SlashCommand> slash_commands() {
         items.push_back({CommandId::Skill, "/skill use", "Enable a skill for later questions", "NAME"});
         items.push_back({CommandId::Skill, "/skill drop", "Disable an active skill", "NAME"});
         items.push_back({CommandId::Skill, "/skill clear", "Disable all active skills"});
+        items.push_back({CommandId::Agents, "/agents", "List project and user custom agent profiles"});
+        items.push_back({CommandId::Agent, "/agent", "Show or manage the active custom agent"});
+        items.push_back({CommandId::Agent, "/agent list", "List discovered custom agent profiles"});
+        items.push_back({CommandId::Agent, "/agent use", "Activate a custom agent profile", "NAME"});
+        items.push_back({CommandId::Agent, "/agent off", "Clear the active custom agent"});
         items.push_back({CommandId::Attach, "/attach", "Queue an image or PDF for the next question", "PATH"});
+        items.push_back({CommandId::Attach, "/attach clipboard", "Attach an image from the system clipboard"});
         items.push_back({CommandId::Attach, "/attach list", "List queued attachments"});
         items.push_back({CommandId::Attach, "/attach clear", "Clear queued attachments"});
+        items.push_back({CommandId::Paste, "/paste", "Attach an image from the system clipboard"});
+        items.push_back({CommandId::EditPrompt, "/edit", "Edit the next prompt in an external editor (Ctrl+G)", "[TEXT]"});
         items.push_back({CommandId::Mcp, "/mcp", "List connected MCP servers and tool counts"});
         items.push_back({CommandId::Lsp, "/lsp", "List connected LSP servers and extensions"});
         items.push_back({CommandId::Stream, "/stream", "Show terminal streaming state"});
@@ -111,7 +124,6 @@ std::span<const SlashCommand> slash_commands() {
         items.push_back({CommandId::Reasoning, "/reasoning show", "Print the current effort without opening a menu"});
         items.push_back({CommandId::Thinking, "/thinking", "Show or hide reasoning stream (on|off)", "STATE"});
         items.push_back({CommandId::Rewind, "/rewind", "Rewind conversation and plan, keeping files", "[N|pick]"});
-        items.push_back({CommandId::Exit, "/exit", "Quit"});
         items.push_back({CommandId::Exit, "/quit", "Alias for /exit"});
         return items;
     }();

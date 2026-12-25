@@ -7,10 +7,11 @@ import fcntl
 import json
 import os
 import re
+import socket
 import struct
 import termios
 
-from support.cli import responses_env
+from support.cli import isolated_env, responses_env
 from support.loopback import Endpoint, run_scripted
 from support.responses import KEY, answer
 from support.terminal import read_until, send_line, terminal, terminal_process
@@ -39,6 +40,30 @@ class Catalog(Endpoint):
 
 
 def test_picker(mint, root, server):
+    # A bound, non-listening local proxy fails deterministically without an external request.
+    # 绑定但不监听的本地代理能稳定模拟连接失败，不产生外部请求。
+    with socket.socket() as port, terminal() as (master, slave):
+        port.bind(("127.0.0.1", 0))
+        proxy = f"http://127.0.0.1:{port.getsockname()[1]}"
+        offline = isolated_env(root, OPENAI_API_KEY=KEY, HTTPS_PROXY=proxy, ALL_PROXY=proxy,
+                               MINT_MODELS_DEV="off", TERM="xterm-256color", WSL_DISTRO_NAME="test")
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 96, 0, 0))
+        with terminal_process([mint, "--no-history"], root, offline, slave) as process:
+            read_until(master)
+            send_line(master, "/model")
+            menu = read_until(master, "Esc Cancel")
+            assert "Offline list (unverified)" in menu and "gpt-5.4-mini" in menu, menu
+            assert "/doctor network" in menu and "HTTPS_PROXY" in menu and KEY not in menu, menu
+            os.write(master, b"\x1b")
+            assert "Model unchanged" in read_until(master)
+            send_line(master, "/providers")
+            assert "catalog=failed" in read_until(master)
+            send_line(master, "/models list")
+            retry = read_until(master)
+            assert "Fetching provider models" in retry and "local suggestions" in retry, retry
+            send_line(master, "/exit")
+            assert process.wait(timeout=5) == 0
+
     base = f"http://127.0.0.1:{server.server_port}"
     env = responses_env(root, server, OPENAI_MODEL="alpha", MINT_PRICE_PER_MTOK="1,0.1,2",
                         MINT_MODELS_DEV="off", HTTPS_PROXY=base, ALL_PROXY=base)

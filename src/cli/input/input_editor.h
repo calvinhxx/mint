@@ -5,6 +5,7 @@
 
 #include <deque>
 #include <functional>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -40,12 +41,13 @@ private:
 
 class InputEditor {
 public:
-    enum class Action { Edit, Submit, Discard, Exit };
+    enum class Action { Edit, Submit, Discard, Exit, ExternalEditor };
 
     explicit InputEditor(const InputHistory& history, PathCompleter completer = {})
         : history_(history), position_(history.size()), completer_(std::move(completer)) {}
     Action handle(const TerminalInput::Event& event);
     void recall_at(std::size_t index);
+    void set_text(std::string text);
     const std::string& text() const { return text_; }
     std::size_t cursor() const { return cursor_; }
     const auto& suggestions() const { return suggestions_; }
@@ -74,6 +76,7 @@ private:
 };
 
 bool read_prompt(std::string_view prefix, const InputHistory& history, std::string& input,
-                 bool show_hint, PathCompleter completer = {});
+                 bool first, bool full_screen, PathCompleter completer = {},
+                 std::function<std::optional<std::string>(std::string_view)> external_editor = {});
 
 } // namespace mint（命名空间结束）

@@ -110,26 +110,26 @@ bool WebAccess::confirm(std::span<const std::string> targets, bool from_model) {
 }
 
 std::string Conversation::web_status() const {
-    return host_.web ? host_.web->status() : "web=off";
+    return host_.permissions.web ? host_.permissions.web->status() : "web=off";
 }
 
 void Conversation::prepare_links(std::string_view prompt, TurnOptions& options) {
     const auto links = prompt_urls(prompt);
     if (links.empty()) return;
-    if (!host_.web || !host_.prepare_web_read)
+    if (!host_.permissions.web || !host_.permissions.prepare_web_read)
         throw std::runtime_error("Web access is unavailable in this build.");
 
     // Validate and deduplicate all destinations before any transfer or approval.
     // 传输和审批前，先校验全部实际目标地址并去重。
     std::vector<std::string> targets;
     for (const auto& link : links) {
-        auto input = host_.prepare_web_read(link);
+        auto input = host_.permissions.prepare_web_read(link);
         const auto& target = std::get<std::string>(input.call.arguments.at("url"));
         if (std::ranges::find(targets, target) != targets.end()) continue;
         targets.push_back(target);
         options.input_reads.push_back(std::move(input));
     }
-    if (!host_.web->approve_input(targets)) throw std::runtime_error("Web access declined.");
+    if (!host_.permissions.web->approve_input(targets)) throw std::runtime_error("Web access declined.");
 }
 
 } // namespace mint（命名空间结束）
