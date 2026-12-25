@@ -154,6 +154,12 @@ ctest --preset vcpkg-osx-release -L integration -L context
 
 Repeated `-L` flags intersect labels, and a module label such as `workspace` spans both unit and integration tests. Platform-dependent tests reuse the same feature checks as the code they cover.
 
+To exercise a WSL2 mount, keep the build and test home on the Linux filesystem. Point `MINT_TEST_WORKSPACE_PARENT` at an existing writable directory on the mounted drive. The checkpoint test creates a disposable subdirectory there. It checks CRLF preservation, Unicode paths, undo after restart and refusal to overwrite an external replacement with identical contents.
+
+```sh
+MINT_TEST_WORKSPACE_PARENT=/mnt/d/work ctest --preset vcpkg-linux-release -R '^checkpoint_resume$'
+```
+
 ### Where to add coverage
 
 | Change | Unit tests | End-to-end checks |
@@ -185,7 +191,7 @@ After tests pass, each desktop Release job checks the package. Pushes and manual
 | Linux embedded core | `core-linux-fallback` | Release hosts and the descriptor cleanup fallback with `MINT_HAS_SPAWN_CLOSEFROM=OFF` |
 | Linux sanitized core | `core-sanitize` | AddressSanitizer and UndefinedBehaviorSanitizer with debug information |
 | macOS arm64 | `vcpkg-osx-release` | System libcurl linkage, pseudo-terminal input, approvals and shell processes |
-| Windows x64 | `vcpkg-windows-release` | MSVC, vcpkg curl and [native console input](../tests/unit/cli/windows_console_test.cpp) in a private console |
+| Windows x64 | `vcpkg-windows-release` | MSVC, vcpkg curl, [console approvals](../tests/unit/cli/windows_console_test.cpp), [full-screen chat and turn controls](../tests/integration/cli/windows_tui_test.py), [file transactions](../tests/unit/adapters/workspace/edit_test.cpp), [PowerShell and Git](../tests/integration/workspace/windows_shell_test.py), [process lifetime](../tests/unit/adapters/workspace/process_windows_test.cpp), stdio MCP and LSP |
 
 CTest emits a JUnit XML report, and [check_test_results.py](../tools/ci/check_test_results.py) verifies it against an independent list of required tests for each profile (rejecting skipped, failed, duplicate, missing, or unexpected entries). Update that list whenever you add a required test. `CI Gate` requires source checks and every matrix job to pass. To run the same check locally on macOS:
 

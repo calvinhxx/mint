@@ -14,13 +14,19 @@ mint --checks
 mint --plan --session work "Propose a fix and identify the regression tests."
 ```
 
-Without a question in a terminal, Mint opens an interactive chat; otherwise it reads arguments or up to 1 MiB from stdin (use `mint -- "-question"` if your prompt starts with a dash). One-shot text output writes the final answer to stdout and progress or usage to stderr. Interactive answers stream by default on a terminal, and `/stream on` or `/stream off` toggles streaming for later questions.
+Without a question in a terminal, Mint opens an interactive chat; otherwise it reads arguments or up to 1 MiB from stdin (use `mint -- "-question"` if your prompt starts with a dash). Bare subcommand aliases are also accepted at `argv[1]`: `doctor [network]`, `models`, `review [preview] [BASE]`, `sessions`, `skills`, `agents`, `checks`, `serve`, and `task-status`. One-shot text output writes the final answer to stdout and progress or usage to stderr. Interactive answers stream by default on a terminal, and `/stream on` or `/stream off` toggles streaming for later questions.
+
+## Parallel worker edits
+
+Run `mint --edit --delegate-edit --session fix --shell --verify auto "Split implementation and tests between two workers."` to stage edits and check the combined result. Use a specific command instead of `auto` when the project has no detected check. Omitting `--shell --verify` leaves conflict, approval and file identity checks enabled, with no build or test command. Plain `--delegate` stays read-only even alongside `--edit`.
+
+The parent has read and coordination tools. Each native worker can privately edit or create UTF-8 files. Adjacent independent delegations can run in parallel. Check `/tasks` for running workers. In editing mode, cancelling one worker rejects the whole submission, including sibling drafts. See [merge rules and limits](runtime.md#parallel-worker-edits) and [interrupted merges](sessions.md#interrupted-worker-merges).
 
 ## What leaves the machine
 
 | Action | Effect |
 | --- | --- |
-| `--version`, `--instructions [PATH]`, `--skills`, `--sessions`, `--models`, `--doctor` | Local only. Invalid provider config can still make a local check fail. |
+| `--version`, `--instructions [PATH]`, `--skills`, `--agents`, `--sessions`, `--models`, `--doctor` | Local only. Invalid provider config can still make a local check fail. |
 | `--doctor network` | Sends a [connection probe](providers.md#diagnostics-and-timeouts) with no API key. |
 | `--list-models`, `/models list`, `/models refresh`, `/model` | May fetch the account catalog and public metadata. [Picking a model ID directly](providers.md#switching-models-in-chat) stays local. |
 | `--sync-models` | Refreshes public model metadata without sending account credentials. |
@@ -30,7 +36,7 @@ Without a question in a terminal, Mint opens an interactive chat; otherwise it r
 | `/context compact` | May make one summary request in semantic mode. [Preview](context.md#manual-compaction) stays local. |
 | [`--shell --verify CMD`](workspace.md#checking-a-task-before-completion) | Runs an approved check before accepting an answer; on failure, its output can go to the provider for one repair pass. |
 | `--checks`, `/checks`, `/plan`, `/continue show` | Local inspection only. |
-| [`/plan approve`](runtime.md#plan-mode), [`/continue`](sessions.md#continuing-an-interrupted-task) | Starts a new model turn under the current launch permissions. |
+| [`/plan approve [--edit] [--shell]`](runtime.md#plan-mode), [`/continue`](sessions.md#continuing-an-interrupted-task) | Starts a new model turn under current permissions; optional flags enable edit/shell in interactive TTY chat. |
 | `/jobs run CMD`, hooks, or configured servers | Launches [local processes](workspace.md#external-tools-and-hooks) with their own side effects. |
 
 Press `Ctrl+C` during inference to cancel. Some system calls take a moment to unwind, partial output may stay on screen, and already-sent requests can still be billed. See [cancellation](providers.md#live-output-and-cancellation) and [reservations](context.md#token-and-cost-accounting).
@@ -97,23 +103,32 @@ Use strings for dollar amounts and integers for counts. Both `config.json` and e
 
 ### Full-screen chat
 
-Run `mint --tui` for an alternate screen with the model, reasoning effort, active permission policy, last context estimate, run cost, attachment count and queued work. Mint reserves the first two rows and anchors the prompt at the bottom. The original terminal screen returns on normal exit. The regular CLI remains the default. The full-screen view needs a color-capable POSIX terminal of at least 42 columns and 14 rows with terminal stdin, stdout and stderr. Unsupported terminals keep the standard input mode. Piped prompts, JSON and one-shot questions use the regular CLI.
+Run `mint --tui` for an alternate screen with the model, reasoning effort, active permission policy, last context estimate, input/output token counts, cache hit rate, run cost, attachment count and queued work. Mint reserves the first two rows and anchors the prompt at the bottom. The original screen returns on normal exit. The regular CLI remains the default.
 
-Use `/view compact` to fold successful calls, `/view tools` for the last turn's recorded tool names, file paths and timings, or `/view full` to print each call. Compact mode is the default in full-screen chat. Approval prompts and failures stay visible. In a full-screen pager use the arrow keys, Page Up, Page Down, Home or End. Press Escape, Enter or `q` to return. The pager is available for help, history, tool details, prompt previews and checkpoint diffs.
+Full-screen chat needs a Windows console with [virtual terminal processing](https://learn.microsoft.com/en-us/windows/console/console-virtual-terminal-sequences) or a color-capable POSIX terminal. Use at least 42 columns and 14 rows and keep all three standard streams attached to the terminal. `TERM=dumb`, a nonempty `NO_COLOR`, and unsupported screens fall back to regular chat. Run `mint --doctor` or `/doctor` to check full-screen and turn-control availability. Use regular mode with piped prompts, JSON and one-shot questions.
+
+Use `/view compact` to fold successful calls, `/view tools` for the last turn's collapsible tool cards (showing `[R]`/`[W]`/`[X]` access badges, bounded argument previews, file paths and timings), or `/view full` to print each call. Compact mode is the default in full-screen chat. Approval prompts and failures stay visible. In a full-screen pager use the arrow keys, Page Up, Page Down, Home or End. Press Escape, Enter or `q` to return. The pager is available for help, history, tool details, prompt previews and checkpoint diffs.
+
+Press `/` inside a pager to find literal text locally. Matching is case-sensitive and spans soft line wraps. Type up to 256 UTF-8 bytes, then press Enter to keep the highlighted match. `n` goes to the next match and `N` goes back. Escape cancels a query in progress or closes the pager. Search terms stay out of model requests and prompt history.
 
 ### Previewing a prompt
 
 `/preview Explain @src/app/main.cpp:1-24` shows the local file expansion, attachment metadata, review notes, active skills, initial project guidance paths and the history limit. The text preview is capped at 32 KiB. Previewing does not run hooks, fetch links or call a provider. Actual context also depends on web policy, subsequent tool results and provider-specific compaction. `/preview` does not submit the question. Like other chat input, its command text can enter prompt history.
 
-`/attach PATH` queues an image or PDF. Use `/attach list` or `/attach clear` before sending. A local preparation error leaves the attachments available for correction. Starting a fresh conversation, a successful resume, a fork or a provider change drops pending attachments and review notes. Startup `--resume NAME --attach PATH` loads the session before applying its explicit attachment.
+`/attach PATH` queues an image or PDF. Use `/attach clipboard` or `/paste` to attach an image from the system clipboard (PNG or 24/32-bit DIB on Windows; `wl-paste`, `xclip`, or `pngpaste` on POSIX). Use `/attach list` or `/attach clear` before sending. A local preparation error leaves the attachments available for correction. Starting a fresh conversation, a successful resume, a fork or a provider change drops pending attachments and review notes. Startup `--resume NAME --attach PATH` loads the session before applying its explicit attachment.
+
+Use `mint --agent NAME` (or `/agents`, `/agent list`, `/agent use NAME`, `/agent off`) to inspect or select a [custom agent profile](workspace.md#external-tools-and-hooks). Use `/disconnect PROVIDER keychain` to remove a credential from the system credential store.
 
 ### Editing and history
+
+In an interactive terminal, you can start typing while Mint opens the first prompt. Type `/ex`, press `Tab` to complete `/exit`, then press `Enter`. Use `/exp` and `Tab` for `/export`. Approval prompts discard queued input after showing the preview.
 
 | Key | Behavior |
 | --- | --- |
 | `/`, then type | Filter [commands](../src/cli/output/help.cpp). Use `↑` and `↓` to pick, `Tab` to complete or show subcommands, `Esc` to close. |
 | `Enter` | Completes a partial suggestion, or submits a finished command or prompt. |
 | `Ctrl+O`, `Alt+Enter`, `Shift+Enter` | Insert a newline (a trailing backslash plus `Enter` also works in plain line mode). |
+| `Ctrl+G`, `/edit [TEXT]` | Edit the current draft or next prompt in an external editor (`MINT_EDITOR`, `VISUAL`, `EDITOR`, falling back to `notepad.exe` on Windows). |
 | `↑` and `↓` (menu closed) | Move across lines in the draft, then browse history. `Ctrl+P` and `Ctrl+N` jump straight to history; moving past the newest item restores your draft and cursor. |
 | `Ctrl+C`, `Ctrl+D` | Discard the draft, or exit when the prompt is empty. |
 
@@ -127,17 +142,21 @@ The editor holds up to 500 entries and 2 MiB in memory. Starting a new conversat
 
 Use `/status` at the prompt for workspace, session, model, mode, last context usage and cumulative cost. A color terminal also shows a compact status line. Use `/config` and `/permissions` to check effective settings locally.
 
-On a POSIX terminal with line input during a turn, submit a complete command while Mint is working. Approval prompts have their own controls.
+Submit a complete command while Mint is working in an interactive Windows console or POSIX terminal. In a Windows console with color output, the draft appears on the activity row in full-screen mode or beside the current output in regular chat. Press Backspace to edit, Escape to discard, or Enter to submit. Windows rejects submissions longer than 8,191 UTF-8 bytes. Approval prompts discard pending keystrokes and require a fresh response.
 
 | Command | Effect |
 | --- | --- |
 | `/steer TEXT` | Redirect the current turn at the next safe boundary. Guidance is literal text, up to 4 KiB pending. Use `/queue` for file references. Prior actions remain in effect. |
 | `/queue TEXT` | Queue up to eight follow-up prompts in order. Slash commands and shell shortcuts are rejected. Each prompt starts its own budgeted turn. |
 | `/drop` | Clear pending prompts. |
+| `/tasks` | Inspect this turn's numeric worker IDs, owners, states and recorded usage locally. |
+| `/cancel ID` | Request cancellation of one running worker by its numeric ID. Siblings and the follow-up queue remain active. |
 | `/pause`, `/go` | Pause before the next model request, tool batch, check or queued question, then resume. Work already in progress can finish. |
 | `/cancel`, `Ctrl+C` | Request cancellation. Pending prompts are discarded. A request already sent can incur costs. |
 
 Cancellation, failure or a proposal awaiting approval drops pending prompts. The queue lives in memory. For a persisted interrupted task, see [continuation](sessions.md#continuing-an-interrupted-task).
+
+For crash recovery across processes, enable [durable tasks](sessions.md#durable-tasks) at launch. Run `mint --resume NAME --task-status --json` from a second terminal to inspect the latest saved progress without loading a provider or revealing worker reports.
 
 ## JSONL and output validation
 
@@ -146,15 +165,15 @@ mint --json --stream "Explain @src/app/main.cpp:1-24"
 mint --json --output-schema result.schema.json "Return the module name as JSON."
 ```
 
-These flags work with a single prompt, piped input, or a Git review. `--stream` requires `--json`. For a normal question, `--json` and `--output-schema` require explicit automatic approval for any enabled write capabilities. `--permission-mode auto-edit` covers file edits only. `--permission-mode yolo` also approves shell commands when enabled. Deny rules remain in force. Use [server approval requests](protocol.md) for per-action decisions in a client. File references inline [workspace text](workspace.md#file-references) into the prompt.
+These flags work with a single prompt, piped input, or a Git review. `--stream` requires `--json`. For a normal question, `--json` and `--output-schema` require enabled write capabilities to run without prompts. Use [`--permission-mode rules`](workspace.md#non-interactive-rules) for exact allowed files and commands. `--permission-mode auto-edit` covers file edits only. `--permission-mode yolo` also approves shell commands when enabled. Deny rules remain in force. Use [server approval requests](protocol.md) for per-action decisions in a client. File references inline [workspace text](workspace.md#file-references) into the prompt.
 
 [JSONL output](../src/adapters/protocol/events.cpp) writes one JSON object per line with `schema_version: 1`. Runtime events track progress, optional `text_delta` lines hold streamed previews, and the closing `result` carries `status`, `answered`, `answer`, `error`, budget details, and run totals. Failures during setup emit an `error` line before any turn starts, so check both the exit code and the final record.
 
 A retry emits `inference_retry` with `step`, `next_attempt`, `http_status` (zero for a transport failure) and `delay_ms`. Retries are attempts within one model request. Use `/trace` to inspect them locally.
 
-For multiple turns in one process, run [`mint --serve`](protocol.md). The server accepts JSONL on stdin and supports capability negotiation, approval requests, queued questions, live status and targeted cancellation.
+For multiple turns in one process, run [`mint --serve`](protocol.md). The server accepts flat JSONL v1 or JSON-RPC 2.0 envelopes on stdin and supports capability negotiation, `agents/list`, approval requests, queued questions, live status and targeted cancellation.
 
-If `result` includes `task_paused: true`, Mint saved progress for [continuation](sessions.md#continuing-an-interrupted-task). Use a named session if you want to resume in a later process.
+For a named or automatically named turn, use `result.session` with `--resume` to select that session even when several tasks ran concurrently. A confirmed save adds `saved_revision`. A paused task can remain in memory after a save failure. Check the [persistence and file fields](protocol.md#turn-results) before resuming or retrying.
 
 [Schema validation](../src/adapters/providers/output_schema.cpp) reads a local schema file up to 64 KiB, includes it in the instructions, and checks the answer before committing history or the plan. Mint can request one corrected JSON answer within the remaining budget. Format repair does not consume the independent verification retry. On a persistent mismatch, `turn_finished` and `result` fail, the process exits with code 1, and previous history stays untouched (the model call still counts against budget, and streamed deltas are only previews).
 

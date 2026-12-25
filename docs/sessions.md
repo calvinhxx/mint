@@ -30,11 +30,11 @@ Rewind leaves workspace files, file checkpoints, input history, older summaries 
 
 The [session store](../src/adapters/session/session_store.cpp) matches the canonical workspace root, session name, and main provider's protocol and endpoint. You can swap models on the same route, though edit, shell, and delegation flags must be passed again on restart. Neither a saved session nor a [restored plan](runtime.md#planning-and-execution-tracking) grants permissions.
 
-Sessions are saved in plaintext. Anonymous chats live in memory until saved or forked; named sessions go under `$MINT_HOME/sessions` (default `~/.mint/sessions`). On POSIX, [session_file.cpp](../src/adapters/session/session_file.cpp) creates directories with mode `0700` and files with mode `0600` (Windows inherits directory permissions). Keep that directory private, since saved answers and summaries may quote code, secrets, or tool output.
+Sessions are saved in plaintext. Anonymous chats live in memory until saved or forked; named sessions go under `$MINT_HOME/sessions` (default `~/.mint/sessions`). On POSIX, [session_file.cpp](../src/adapters/session/session_file.cpp) creates directories with mode `0700` and files with mode `0600` (appending a WSL2 DrvFS hint when a 9p mount lacks `metadata`; Windows inherits directory permissions and enforces `FILE_ID_INFO` read receipts for `turn_journal`, `undo_journal`, and `session_sync`). Keep that directory private, since saved answers and summaries may quote code, secrets, or tool output.
 
 | Stored data | Contents |
 | --- | --- |
-| Chat JSON | Workspace path, endpoint tag, name, revision, completed pairs, optional plan, summaries, provenance, and recovery pointers (no credentials, raw streams, or provider replay fields). |
+| Chat JSON | Workspace path, endpoint tag, name, revision, completed pairs (`exchanges` stays strictly `{question, answer}`), optional top-level `tool_traces` metadata (`name`, `target`, `failed` only; no raw outputs or `delegate_task`), optional plan, summaries, provenance, and recovery pointers (no credentials, raw streams, or provider replay fields). |
 | `.checkpoints` | Full before/after file bytes, file versions, and retired hunk IDs (never placed in chat JSON or model requests). |
 | `.edit` | Approved write intents, staged identities, and receipts for an interrupted turn. |
 
@@ -63,13 +63,39 @@ Once tool work has started, the [runtime](../src/engine/runtime/agent_runtime.cp
 - If approved execution pauses, the record pins the reviewed request and proposal so later turns cannot overwrite the goal; if compaction dropped that pair, Mint asks for a new plan before sending anything.
 - Each continuation gets a new per-question budget while the process keeps cumulative spend and active holds (a restart starts a new run ledger).
 
-Pause records are written during normal unwind after an interruption. A hard kill can leave only the [edit journal](#recovering-a-named-session), which handles file recovery separately from the agent loop.
+Ordinary sessions write pause records during normal unwind after an interruption. A hard kill can leave only the [edit journal](#recovering-a-named-session), which handles file recovery separately from the agent loop.
+
+## Durable tasks
+
+Use `--durable` to save recovery points while a text task runs. Supply `--session NAME`, resume a named chat, or let Mint generate a name. Use `mint --sessions` to find an automatically named task. Durable mode is available for questions, interactive chat, planning and continuation. It excludes attachments, JSON Schema output, Git review requests and server mode. Regular `--json` output works.
+
+```sh
+mint --durable --session audit --delegate --parallel-subagents "Review parsing and tests independently."
+mint --resume audit --task-status
+mint --resume audit --continue --delegate --parallel-subagents
+```
+
+1. The [runtime](../src/engine/runtime/task_recovery.cpp) saves the original prompt before the first inference, then records guidance, plans, completed batches, worker transitions and action fingerprints. A worker can finish and publish its report while a sibling is still running. The parent writes all recovery points.
+2. A per-session OS lock prevents another durable turn from taking over a live task. Process exit releases the lock. A leftover `.task-lock` path does not indicate a live owner. Revision checks still reject stale publications. The pause record and edit journal use the same atomic session index.
+3. Inspect the last committed state with `--resume NAME --task-status` or add `--json`. This offline read requires no credentials, sends no request and leaves the edit journal intact. The saved state can show `running` after a crash. It is a snapshot, not a liveness probe.
+4. Run `--resume NAME --continue` in the same workspace and endpoint with any required launch flags and the original verification command. Continuation inherits durability. It starts a new parent inference, refreshes file mentions and clears temporary grants. Without `--delegate`, the parent receives worker IDs, dependencies and states only. With delegation, it can reuse historical reports and request unfinished work. Pending calls never execute merely because they were present on disk.
+5. A successful answer removes the recovery record. In chat, use `/continue show` to inspect the question and plan, or `/continue clear` to discard a pause. File checkpoints remain independent.
+
+**Storage and limits.** The local session is plaintext. Alongside the existing pause fields, durable mode stores up to eight [worker records](runtime.md#durable-investigations) with task text and bounded reports. Reports may quote source files. No provider replay, permission grants or executable command arguments are needed for recovery. An attempted action is recorded before approval and execution, so even a declined or interrupted attempt can block an identical retry. Check the live workspace before proceeding. A crash can interrupt in-flight work before its result is recorded. External effects, paraphrased commands and billing cannot be rolled back.
+
+### Interrupted worker merges
+
+With [parallel edits](runtime.md#parallel-worker-edits), `staged` means the worker returned a private draft or report awaiting acceptance. Mint saves its assignment and counters. Draft bytes and provisional reports stay in memory. After a process exit, inspect `--resume NAME --task-status` and the working files. Resume with `--resume NAME --continue --edit --delegate-edit` and the original verification flags. The parent must request fresh work if needed. Previously attempted actions are still protected against replay, including attempts later rolled back.
+
+Before publication, terminating the CLI discards all drafts. During publication and verification, the ordinary file journal can already contain receipts for some or all files. Reopening the named session reconciles them into an undo checkpoint. Inspect `/diff` before continuing. A process kill cannot execute the in-process rollback handler. External effects of a verification command remain outside file checkpoints.
 
 ## File checkpoints
 
 Interactive chats and named one-shot edits record [checkpoints](../src/engine/checkpoints/include/checkpoints/checkpoints.h): each modified turn stores the exact bytes on disk before Mint's first approved write and the final version published. Existing staged, unstaged, and untracked changes form the baseline, and undo never runs Git or touches the index, chat, or usage.
 
-Only `edit_file` and `create_file` are tracked. Approved edits can remain on disk after a later model error, cancellation, or save failure; shell commands, background jobs, and external tools stay outside recovery.
+Mint tracks `edit_file`, `apply_edits` and `create_file`. Approved edits can remain on disk after a later model error, cancellation or save failure. `delete_file`, `move_file`, shell commands, background jobs and external tools stay outside file undo checkpoints.
+
+On native Windows, start with `mint --edit --session work` and reopen with `mint --edit --resume work`. Checkpoints record Windows file IDs, parent identity, timestamps and file attributes. A different file with the same contents cannot inherit permission to undo. Use the same operating system and workspace to resume. WSL2 and native Windows use different file identities and session locations.
 
 The stack keeps up to 12 changed turns, 32 file records, and 32 MiB of combined before/after bytes. When a turn ends, Mint drops files reverted to their starting bytes before evicting the oldest full turns (empty newly created files still count, and reverting within one turn can refresh a linked identity without evicting history). An edit that would exceed limits on its own is rejected before prompting. Checkpoints also count up to 256 shell approvals (including failed commands) and block the next approval before prompting.
 

@@ -100,7 +100,7 @@ flowchart LR
     stdio -->|Child processes| platform[mint_platform]
     logging[mint_logging] -->|Environment paths| platform
     logging -->|Log sinks| spdlog[spdlog]
-    platform -->|POSIX processes| threads[Threads]
+    platform -->|Child processes| threads[Threads]
 ```
 
 ## One question, two tool calls

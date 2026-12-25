@@ -194,6 +194,28 @@ The [read scheduler](../src/engine/tools/read_scheduler.cpp) inspects consecutiv
 
 Pass `--delegate` to allow read-only investigations. The default limit is two per question. Set `MINT_MAX_SUBAGENTS` or `max_subagents` in the user configuration to a value from 1 to 8. Add `--parallel-subagents` to run eligible calls together. Check [roles and rates](providers.md#configuring-subagents) before sending a prompt.
 
+### Durable investigations
+
+With `--durable --delegate`, `delegate_task` accepts a stable `id` and an array of earlier worker IDs in `depends_on`. A null ID requests an automatic name. IDs are case-sensitive and contain 1–32 ASCII letters, digits, hyphens or underscores. The original task is limited to 2,048 UTF-8 bytes and the report to 4,096. Separate invocations can use different provider call IDs.
+
+To reuse a completed report, keep the same worker ID, task, ordered dependencies, agent profile and editing mode. Two profiles given the same question receive separate automatic IDs. Use a new explicit ID after changing a profile. The session stores the profile name and a fingerprint of its source, instructions, tools, step limit and mode. When a profile changes or disappears, Mint discards its old report and derived reports before sending the next request. Reports from older snapshots that lack identity information require a fresh investigation.
+
+For example, a parent with at least three worker slots can request these investigations in order.
+
+```json
+[
+  {"id":"parser","task":"Trace parser boundaries","depends_on":[]},
+  {"id":"tests","task":"Find coverage gaps","depends_on":[]},
+  {"id":"review","task":"Compare the two findings","depends_on":["parser","tests"]}
+]
+```
+
+The [scheduler](../src/engine/agent/subagent.cpp) can run the first two together. The third receives only its requested reports as untrusted evidence after both have completed. Unknown, duplicate and forward dependencies are rejected. Rebinding a worker ID to different work fails. A completed report can be stale after a file change. Recheck current files and choose a new ID for fresh investigation. A reused report consumes the parent's tool call but no new worker request or child slot. Existing budget and hook checks still apply.
+
+In this mode an `update_plan` step can use a worker ID as its `owner`. A read-only investigation must finish before its step can complete. During execution, `/tasks` shows live numeric IDs and states. `/cancel ID` targets only that running worker. Numeric IDs are scoped to one turn and differ from the stable names stored for [recovery](sessions.md#durable-tasks).
+
+With [parallel edits](#parallel-worker-edits), the parent can explicitly request completion for a step whose owner is `staged`. That step stays unfinished in live events and recovery snapshots until the combined edits pass approval and any configured verification. Only completion requests in the latest valid plan apply. A rejection, cancellation or rollback leaves the steps unfinished. After a restart the parent must request completion again. See the [worker plan tests](../tests/integration/agent/worker_plan_test.py).
+
 ```mermaid
 sequenceDiagram
     participant P as Parent
@@ -216,9 +238,20 @@ sequenceDiagram
 
 The [scheduler](../src/engine/agent/subagent.cpp) validates tasks up to 2,048 UTF-8 bytes and assigns launch IDs. Each [native worker](../src/engine/agent/backend.cpp) gets its own session, context window, call IDs, and tool cache while sharing the project root, initial rules, router, cancellation source, and budget. Workers never see the parent transcript, plan, or approval callbacks.
 
-Only explicitly delegatable read-only tools reach a worker (`list_files`, `find_files`, `search`, and `read_file`). A delegation counts as one result on the parent plan, and only the final report (capped at 4 KiB with a UTF-8-safe truncation marker) enters parent replay as untrusted evidence.
+Under `--delegate` only explicitly delegatable read-only tools reach a worker (`list_files`, `find_files`, `search`, and `read_file`). A delegation counts as one result on the parent plan, and only the final report (capped at 4 KiB with a UTF-8-safe truncation marker) enters parent replay as untrusted evidence.
 
 After charging the parent batch, serial delegation needs three remaining requests and one tool call; each worker can use at most three requests and six calls, leaving one request slot for the parent's answer. With verification enabled, Mint first caps available steps at the forecast and reserves two extra requests and two tool slots for repair and recheck (during a repair, it keeps one corrective action and the answer). Invalid tasks or tight limits return local tool errors; provider errors and budget overruns stop the turn.
+
+### Parallel worker edits
+
+`--edit --delegate-edit` enables native delegation and concurrent scheduling. The parent model receives project reads, planning and delegation. Its final text submission starts host acceptance. Workers receive local file discovery and private `read_file`, `edit_file`, `apply_edits` and `create_file` tools. They have no command execution, approval, external tool or nested delegation handlers. Plan mode remains read-only.
+
+1. [Drafts](../src/adapters/workspace/editing/worker_drafts.cpp) pin each editable file on first access, including dirty and untracked text. A worker reads its own changes over this shared baseline. Search and listing use the live project and exclude private drafts. A dependent worker receives prerequisite reports only. The project tree, Git index and branch stay untouched during drafting.
+2. [Merge](../src/adapters/workspace/editing/worker_merge.cpp) uses line ranges in the original file. Identical changes coalesce. Independent ranges can compose, including adjacent replacements. Conflicting replacements, ambiguous ranges and different creations of the same path reject the batch. A failed or cancelled delegation also prevents publication.
+3. A configured `stop` hook reviews the parent answer while edits are private. A revision keeps the drafts in memory. A final rejection discards them without seeking approval or running the host check. After the answer passes, [publication](../src/adapters/workspace/editing/worker_batch.cpp) validates every path, version and preview. The parent runs pre-tool hooks on staged operations and obtains approval for each merged file under the normal edit rules. It rechecks every baseline after approval. The host publishes files individually with the existing edit journal and checks the resulting file identities.
+4. When configured, `--shell --verify COMMAND` runs once against the combined files. A failed check, cancellation or write failure triggers reverse-order rollback. A later external change blocks rollback of that file and is reported by path. Successful publication creates a single checkpoint for changed files. The host buffers final answer text until acceptance. See [interruption limits](sessions.md#interrupted-worker-merges).
+
+The default turn budget in this mode is 16 requests and 32 calls. Explicit settings and environment limits take precedence. Each writer can use at most six requests and twelve calls within the shared budget. The draft store retains up to 128 files and 32 MiB across baselines and variants, with 4 MiB per file. Publication also obeys the [checkpoint limits](sessions.md#file-checkpoints). The CLI can combine this mode with `--worktree NAME` for a separate Git checkout from HEAD. Worker isolation alone uses private in-memory file versions.
 
 ### Agent backends
 

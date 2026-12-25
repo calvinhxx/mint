@@ -35,11 +35,13 @@ Before sending a search, Mint checks that the shared token and dollar balance ca
 
 You can also put these defaults in [user configuration](cli.md#user-configuration). [Budget parsing](../src/adapters/providers/config/budget_config.cpp) rejects out-of-range counts and extra decimal places. For custom endpoints, set [`MINT_PRICE_PER_MTOK`](providers.md#model-discovery-capabilities-and-pricing) before asking a question.
 
+The active agent's `max_steps` can reduce the configured request limit. The tighter limit covers the answer, delegated requests, revisions and automatic semantic summaries. A worker profile can further reduce its own share. A context-length rejection uses a request slot. Mint compacts and retries at most once, only if another slot remains.
+
 ### Token and cost accounting
 
 Output such as `Reserved Output 4096` means Mint is still holding that output allowance for an in-flight or unconfirmed request; `Confirmed est.` reflects provider-reported counts at the configured rates. Both are local estimates, so use the provider's own billing controls for hard account caps.
 
-1. Reserve before sending: serialize history, tool definitions, replay data, and results, reserving one input token per encoded byte plus 256 for framing at the higher of the input and cache-write rates. Output is capped at the smallest limit across model, request, remaining tokens, and affordable cost; if fewer than 16 output tokens fit, Mint stops locally.
+1. Reserve before sending: serialize history, tool definitions, replay data, and results, estimating ASCII bytes at ~3 bytes per token (`(ascii + 2) / 3`) and non-ASCII bytes at 1 token per byte plus 256 for framing at the higher of the input and cache-write rates (when priced; `MINT_ALLOW_UNPRICED=1` skips USD charges while keeping token caps). Output is capped at the smallest limit across model, request, remaining tokens, and affordable cost; if fewer than 16 output tokens fit, Mint stops locally.
 2. Settle from usage: on a complete reply, consistent reported counts replace the reservation. Cache hits count toward input and reasoning counts toward output; only verified cache reads receive discounts. Pricing tiers use estimated input before dispatch and reported input at settlement.
 3. Keep holds when usage is missing: timeouts or incomplete reports leave unconfirmed amounts reserved. Partial counts can increase a hold or reveal an overrun, which stops further requests and tool calls. Later model switches never reprice earlier charges.
 
@@ -79,12 +81,12 @@ Worker charges are rolled into the process ledger once per turn before autosave,
 
 ### Two kinds of reuse
 
-- Provider prompt caching: the OpenAI profile keeps instructions, tool definitions, and a permission-specific `prompt_cache_key` stable across steps when possible (new project rules or compaction can change the prefix). Messages uses top-level `cache_control`. No profile assumes a cache hit before sending.
+- Provider prompt caching: the OpenAI profile keeps instructions, tool definitions, and a permission-specific `prompt_cache_key` stable across steps when possible (dynamically discovered subdirectory rules attach to the latest step to avoid invalidating historical prefixes). Anthropic Messages places static `ephemeral` breakpoints on `system[0]` and the final tool definition alongside top-level `cache_control`. No profile assumes a cache hit before sending.
 - Tool result reuse: the [registry](../src/engine/tools/tool_registry.cpp) compares normalized arguments after applying defaults. Repeating a successful reusable call returns a short reference under the new call ID (different line ranges count as distinct). Writes and commands clear cached reads before running even if they fail, failed reads can be retried, and each new question starts with an empty cache.
 
 ## Project guidance and history selection
 
-Run `mint --instructions src/cli/turn.cpp` at the Mint root to preview the rule chain offline, or pass `mint --scope src/cli` to preload a subtree. For that path, the [resolver](../src/engine/agent/project_context.cpp) checks `AGENTS.md`, `src/AGENTS.md`, and `src/cli/AGENTS.md` in order, skipping missing or blank files. Deeper rules apply only inside their own subtree, and Mint never walks above the launch directory.
+Run `mint --instructions src/cli/turn.cpp` at the Mint root to preview the rule chain offline, or pass `mint --scope src/cli` to preload a subtree. For that path, the [resolver](../src/engine/agent/project_context.cpp) optionally loads global `~/.mint/AGENTS.md` (when safe and present) followed by per-directory `AGENTS.md` (falling back to `CLAUDE.md` per directory) along `src/AGENTS.md` and `src/cli/AGENTS.md` in order, skipping missing or blank files. Deeper rules apply only inside their own subtree, and Mint never walks above the launch directory.
 
 | Command | Effect |
 | --- | --- |
@@ -168,7 +170,7 @@ flowchart TD
 1. `TurnBudget::input_room()` computes the available input space without charging it, keeping active holds and leaving room for at least 16 output tokens (minus 256 bytes for framing). A measured prefix is used only if it fits whole, and both the model window and optional `MINT_CONTEXT_BYTES` (4,096 to 16,777,216; fallback 65,536) bound the target.
 2. Project guidance, the current question, provider replay items, tool call IDs and order, the latest tool batch, and full results referenced by that batch are all protected. Existing excerpts stay fixed for the rest of the question.
 3. Older tool outputs over 576 bytes are trimmed to 256 bytes from each end on UTF-8 boundaries, recording the omitted byte count. Failed commands keep their failure marker and exit status. `Turn::forget_result` evicts trimmed reads from the turn cache so a fresh call can fetch the full text again.
-4. If the request is still too large, Mint drops the oldest complete user/assistant pairs as needed and folds each into a request-local summary copy. A later question with a larger window can still replay the originals.
+4. If the request is still too large, Mint drops oldest historical tool traces first and then omits complete user/assistant pairs as needed, folding each omitted pair into a request-local summary copy. A later question with a larger window can still replay the originals. On HTTP `context_length_exceeded` / `string_above_max_length`, the agent compacts history and oversized step outputs once and retries automatically.
 5. Project guidance is attached once to the first retained user question (skipping any prior plan): separate text blocks in Responses and Messages, or a single prefixed string in Compatible Responses. Encoding overhead counts toward the target.
 6. Remaining space holds one user message ahead of retained exchanges, packing complete summary lines by actual JSON-escaped byte cost (including labels, role, separators, and framing). If nothing fits and a recent pair was dropped, Mint inserts a short omission notice only if it fits. Optional context never evicts a full recent pair or inflates the request beyond its original size.
 7. Anthropic Messages and Gemini merge adjacent historical text; if a saved plan sits first, it is prepended to the first user message as labeled history while preserving guidance, the current question, and tool replay blocks. Compatible Responses gateways receive omission notices as user text. Finally, Mint serializes and reserves the cost once; protected content can exceed the soft target, though hard input, output, and cost caps still apply. A new question resets temporary compaction decisions.

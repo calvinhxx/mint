@@ -88,7 +88,7 @@ The [model registry](../src/adapters/providers/include/providers/model_registry.
 
 1. Which IDs the account exposes: [discovery](../src/adapters/providers/catalog/model_discovery.cpp) sends authenticated GETs to `/models` (or `/v1/models` on Anthropic), skipping auth on free loopback routes. It needs no initial model or rate, drops invalid or duplicate IDs, and sends no prompts or code.
 2. Whether Mint can use an ID: [capability checks](../src/adapters/providers/catalog/model_capabilities.cpp) merge provider metadata with known specs, using public metadata to fill gaps and taking the lower overlapping token limit. The picker hides known incompatibilities (no tool support or under 16 output tokens), while `tools unknown` stays selectable.
-3. What rate to reserve: explicit and inherited rates take precedence over [built-in estimates](../src/adapters/providers/catalog/model_pricing.cpp) and Models.dev (used only on matching official profiles and base URLs). Account listings never set prices, and unknown paid rates block inference.
+3. What rate to reserve: explicit and inherited rates take precedence over [built-in estimates](../src/adapters/providers/catalog/model_pricing.cpp) and Models.dev (used only on matching official profiles and base URLs). Account listings never set prices, and unknown paid rates block inference unless `MINT_ALLOW_UNPRICED=1` is set with no explicit USD cap (`MINT_RUN_USD`/`MINT_TURN_USD`), in which case requests run as `unpriced` under token limits only.
 
 `MINT_PRICE_PER_MTOK` accepts USD per million tokens as `input,cached_read,output[,cache_write]` (for example `1,0.1,3,1.25`; omitting the fourth field bills cache writes at the input rate). [Validation](../src/adapters/providers/config/budget_config.cpp) allows up to three decimal places, requires positive input and output rates, and keeps read rates between zero and input. The override stays active after switching models.
 
@@ -128,9 +128,13 @@ Run `/providers` to see local configuration, each cached model count and the las
 | `/models favorites`, `/models recent` | Choose a favorite or one of the last six distinct model selections across runs. Selection by ID skips discovery. |
 | `/models favorite`, `/models unfavorite` | Add the current model to `favorite_models` in the user configuration or remove it. |
 | `/models default` | Save the current provider and model for future launches. |
-| `/connect google keychain` | On macOS, explicitly open a hidden key prompt for the official Gemini endpoint. |
+| `/connect google env` | Load a missing Gemini key from Windows user environment variables for this interactive Mint run. |
+| `/connect google keychain` | Explicitly open a hidden key prompt to save the official Gemini key in the system credential store (macOS Keychain, Windows Credential Manager, or Linux Secret Service). |
+| `/disconnect google keychain` | Delete the stored official Gemini key and remove the provider from `keychain_providers`. |
 
 [Model commands](../src/cli/commands/model_commands.cpp) contact only the selected provider for its catalog. Each provider has a separate five-minute in-memory cache. A failed refresh keeps the last successful list for that provider. The [picker](../src/cli/input/model_picker.cpp) filters for priced, compatible entries and groups dated snapshots under the base ID. Listing a model does not verify inference access.
+
+If the connection fails before a successful listing, the interactive picker can suggest compatible models from built-in rates and local Models.dev metadata for the official OpenAI, Anthropic and Google endpoints. The offline list is unverified. Mint retries discovery next time. Use `/doctor network` to probe the active endpoint without credentials and `/models refresh PROVIDER` to retry. In WSL2, check `wslinfo --networking-mode` and `HTTPS_PROXY` if your Windows proxy listens only on loopback. [Mirrored networking](https://learn.microsoft.com/en-us/windows/wsl/networking#mirrored-mode-networking) with `autoProxy=true` in `.wslconfig` (or an explicit `HTTPS_PROXY`) allows WSL2 to reach that proxy through `127.0.0.1`.
 
 Type space-separated search terms. Use the arrow keys to move and expand snapshots, `Enter` to select, and `Esc` or `Ctrl+C` to cancel. In line mode, choose a listed number or enter a model ID at the model prompt. Empty input or `0` cancels.
 
@@ -172,15 +176,25 @@ Recent IDs are stored separately in `$MINT_HOME/recent-models.json`. Use `--no-h
 }
 ```
 
-### Optional macOS Keychain
+### Optional system credential store
 
-Run `/connect PROVIDER keychain` for `openai`, `google` or `anthropic` on the official endpoint. Enter a key only after the hidden prompt appears. Empty input cancels. A nonempty entry saves or replaces the matching generic password in the macOS login Keychain, under the service `Mint CLI provider key` and the provider's key variable as the account. The editor and history never receive this input. Keep keys out of slash command arguments and configuration files.
+On Windows, a running terminal can miss a newly saved user environment variable. Mint checks for the variable without reading its value. When prompted, run `/connect openai env`, `/connect google env` or `/connect anthropic env` in Mint, then retry `/model`. Only that provider's official endpoint can use the imported key. The command leaves the process environment and configuration files unchanged. It cannot replace a process variable or an enabled credential store. For scripts, restart the parent terminal or supply the variable explicitly.
 
-Mint records only provider names in `keychain_providers` in the user configuration. Restart to enable this source. Explicit environment variables take precedence. Keychain lookup is opt-in and restricted to the matching official URL. Other endpoints and separate worker credentials use their own environment settings. Remove a provider from `keychain_providers` to stop lookup. To remove the stored password, delete its entry with Keychain Access.
+Run `/connect PROVIDER keychain` for `openai`, `google` or `anthropic` on the official endpoint. Enter a key only after the hidden prompt appears. Empty input cancels. A nonempty entry saves or replaces the matching credential in the platform backend:
+
+- **macOS:** login Keychain (`Mint CLI provider key` service, provider key variable as account).
+- **Windows:** Windows Credential Manager (`CRED_TYPE_GENERIC`, local machine persistence).
+- **Linux:** Secret Service via `secret-tool` when `DBUS_SESSION_BUS_ADDRESS` is set.
+
+The editor and history never receive this input. Keep keys out of slash command arguments and configuration files.
+
+Mint records only provider names in `keychain_providers` in the user configuration. Restart to enable this source. Explicit environment variables take precedence. Credential lookup is opt-in and restricted to the matching official URL. Other endpoints and separate worker credentials use their own environment settings. Run `/disconnect PROVIDER keychain` to delete the stored credential and remove the provider from `keychain_providers`.
 
 ## Diagnostics and timeouts
 
 `mint --doctor` and `/doctor` print build/terminal details, route checks, libcurl and TLS versions, and configured proxy variable names while hiding proxy values and credentials.
+
+On Windows, Mint also reports an available local proxy for OpenAI, Google Gemini, Anthropic and Models.dev. Explicit proxy environment variables take priority. Otherwise, Mint can use one manual HTTP proxy configured in Windows at `127.0.0.1:PORT`, `localhost:PORT` or `[::1]:PORT`. Windows bypass patterns and `NO_PROXY` still apply. Mint skips automatic configuration scripts, custom provider hosts, local endpoints, MCP and web tools when resolving this fallback.
 
 Run `mint --doctor network` or `/doctor network` to send a HEAD probe to the main base URL with no auth header, prompt, or redirects (4-second connect, 8-second total). Even HTTP 401 confirms reachability; verify keys and permissions separately.
 
