@@ -1,6 +1,7 @@
 #pragma once
 
 #include "tools/tool_registry.h"
+#include "tools/worker_edits.h"
 #include "workspace/workspace.h"
 
 #include <functional>
@@ -22,6 +23,9 @@ struct WorkspaceApprovals {
     // Optional post-edit hook (e.g., LSP sync + diagnostics) appended after edit_file/create_file.
     // 可选的编辑后钩子（如 LSP 同步与诊断），输出附加在 edit_file/create_file 结果之后。
     AfterEdit after_edit{};
+    // Optional live output callback invoked with stdout/stderr chunks during run_command.
+    // 可选的实时输出回调，在 run_command 执行期间接收 stdout/stderr 分块数据。
+    std::function<void(std::string_view)> on_command_output{};
 };
 
 bool web_fetch_available() noexcept;
@@ -32,5 +36,6 @@ std::string fetch_web_context(const std::string& url, const std::string& github_
                               const std::function<bool()>& cancelled, bool allow_loopback = false);
 std::string workspace_instructions(const WorkspaceApprovals& approvals = {});
 ToolRegistry workspace_tools(const Workspace& workspace, const WorkspaceApprovals& approvals = {});
+WorkerEditFactory worker_edits(const Workspace& workspace, const ApproveEdit& approve);
 
 } // namespace mint（命名空间结束）

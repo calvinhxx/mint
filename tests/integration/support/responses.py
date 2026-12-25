@@ -43,7 +43,7 @@ def check_request(path, auth, body):
     tools = {t["name"]: t for t in body["tools"] if t["type"] == "function"}
     for name, fields in [("list_files", {"path"}), ("find_files", {"path", "glob", "limit"}),
                          ("read_file", {"path", "offset", "limit"}),
-                         ("search", {"path", "pattern", "limit", "case_sensitive", "glob", "regex", "context_lines"})]:
+                         ("search", {"path", "pattern", "limit", "case_sensitive", "glob", "regex", "context_lines", "output_mode"})]:
         schema = tools[name]["parameters"]
         assert tools[name]["strict"] is True and schema["type"] == "object"
         assert schema["additionalProperties"] is False
@@ -53,7 +53,7 @@ def check_request(path, auth, body):
                 assert set(prop["type"]) == {"integer", "null"}
             elif field in {"case_sensitive", "regex"}:
                 assert set(prop["type"]) == {"boolean", "null"}
-            elif field == "glob":
+            elif field in {"glob", "output_mode"}:
                 assert set(prop["type"]) == {"string", "null"}
             else:
                 assert prop["type"] == "string"

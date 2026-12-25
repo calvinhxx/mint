@@ -1,6 +1,7 @@
 #include "core/cancellation.h"
 #include "workspace_tools/workspace_tools.h"
 #include "support/check.h"
+#include "support/files.h"
 #include "support/temp_dir.h"
 
 #if __has_include("agent/agent.h") || __has_include("runtime/agent_runtime.h")
@@ -34,6 +35,17 @@ int main() {
     if (!available.shell) unavailable({{}, approve});
     if (!available.edit) unavailable({approve, {}});
     else {
+        bool asked = false;
+        WorkspaceApprovals refuse;
+        refuse.edit = [&](const EditApproval& request) {
+            check(request.create && request.path == "中文 空格.txt" && request.preview.find("+draft") != request.preview.npos);
+            asked = true;
+            return false;
+        };
+        const auto denied = workspace_tools(workspace, refuse).execute(
+            {"deny", "create_file", {{"path", "中文 空格.txt"}, {"content", "draft"}}});
+        check(asked && denied.failed && !std::filesystem::exists(temp.path / u8"中文 空格.txt"));
+
         // Older copies held by registered tools must see activation on the original workspace.
         // 在原始工作区启用检查点后，已注册工具持有的旧副本也必须可见。
         const auto writers = workspace_tools(workspace, {approve, {}});
@@ -65,6 +77,67 @@ int main() {
             {"e1", "edit_file", {{"path", "diag.txt"}, {"old_text", "hi"}, {"new_text", "bye"}}});
         check(!edited.failed);
         history->finish_turn();
+        check(test::read_bytes(temp.path / "diag.txt") == "bye\n");
+        history->restore(history->archive());
+        check(history->undo(0, approve).starts_with("Undid") && !std::filesystem::exists(temp.path / "diag.txt"));
+
+        // Verify search output_mode, create_parents, delete_file, and move_file tools.
+        // 验证 search 输出模式、create_parents、delete_file 与 move_file 工具。
+        const auto edit_tools = workspace_tools(workspace, {approve, {}});
+        std::set<std::string> edit_names;
+        for (const auto& spec : edit_tools.describe()) edit_names.insert(spec.name);
+        check(edit_names.contains("delete_file") && edit_names.contains("move_file"));
+        history->begin_turn();
+        check(!edit_tools.execute({"cp", "create_file",
+                                   {{"path", "deep/sub/item.txt"}, {"content", "needle\nneedle\n"},
+                                    {"create_parents", true}}}).failed);
+        history->finish_turn();
+        const auto files_res = edit_tools.execute(
+            {"sf", "search", {{"path", "."}, {"pattern", "needle"}, {"output_mode", "files_with_matches"}}});
+        check(!files_res.failed && files_res.output == "deep/sub/item.txt\n");
+        const auto count_res = edit_tools.execute(
+            {"sc", "search", {{"path", "."}, {"pattern", "needle"}, {"output_mode", "count"}}});
+        check(!count_res.failed && count_res.output == "deep/sub/item.txt: 2\n");
+        check(edit_tools.execute(
+            {"sb", "search", {{"path", "."}, {"pattern", "needle"}, {"output_mode", "invalid"}}}).failed);
+        const auto mv_res = edit_tools.execute(
+            {"mv", "move_file", {{"from", "deep/sub/item.txt"}, {"to", "moved/item.txt"}, {"create_parents", true}}});
+        check(!mv_res.failed && !std::filesystem::exists(temp.path / "deep/sub/item.txt") &&
+              std::filesystem::exists(temp.path / "moved/item.txt"));
+        const auto del_res = edit_tools.execute({"rm", "delete_file", {{"path", "moved/item.txt"}}});
+        check(!del_res.failed && !std::filesystem::exists(temp.path / "moved/item.txt"));
+
+        // Worker drafts exclude delete_file/move_file and reject create_parents=true.
+        // 子代理草稿工具集不包含 delete_file/move_file，且拒绝 create_parents=true。
+        auto worker_factory = worker_edits(workspace, approve);
+        auto drafts = worker_factory();
+        const auto draft_tools = drafts->open(1);
+        std::set<std::string> draft_names;
+        for (const auto& spec : draft_tools.describe()) draft_names.insert(spec.name);
+        check(!draft_names.contains("delete_file") && !draft_names.contains("move_file"));
+        check(draft_tools.execute({"dcp", "create_file",
+                                   {{"path", "x/y/z.txt"}, {"content", "no"}, {"create_parents", true}}}).failed);
+    }
+
+    if (available.shell) {
+        std::string streamed;
+        WorkspaceApprovals cmd_grants;
+        cmd_grants.command = approve;
+        cmd_grants.on_command_output = [&](std::string_view chunk) { streamed.append(chunk); };
+        const auto cmd_tools = workspace_tools(workspace, cmd_grants);
+        std::set<std::string> cmd_names;
+        for (const auto& spec : cmd_tools.describe()) cmd_names.insert(spec.name);
+        for (const auto* required : {"run_command", "read_spill", "start_job", "list_jobs", "read_job", "stop_job"}) {
+            check(cmd_names.contains(required), required);
+        }
+        std::filesystem::create_directory(temp.path / "sub_cmd");
+#ifndef _WIN32
+        const auto run_res = cmd_tools.execute(
+            {"rc", "run_command", {{"command", "pwd -P\nprintf stream"}, {"cwd", "sub_cmd"}, {"timeout_seconds", 300}}});
+        check(!run_res.failed && streamed.find("stream") != std::string::npos,
+              "run_command failed cwd or streaming check");
+#endif
+        check(!cmd_tools.execute({"lj", "list_jobs", {}}).failed);
     }
 
     // Opt-in web_fetch is non-delegatable and blocks private/local/non-HTTPS URLs by default.

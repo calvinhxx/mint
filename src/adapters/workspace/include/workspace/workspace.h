@@ -2,6 +2,7 @@
 
 #include "workspace/edit.h"
 #include "workspace/process.h"
+#include "workspace/worker_batch.h"
 #include "checkpoints/checkpoints.h"
 
 #include <chrono>
@@ -76,6 +77,10 @@ public:
     std::string move_file(const std::string& from_relative, const std::string& to_relative,
                           const ApproveEdit& approve, const std::function<bool()>& cancelled = {},
                           bool create_parents = false) const;
+    WorkerFile worker_file(const std::string& relative, bool create,
+                           const std::function<bool()>& cancelled = {}) const;
+    void publish_workers(const std::vector<WorkerFile>& files, const ApproveEdit& approve,
+                         const std::function<void()>& verify, const std::function<bool()>& cancelled = {}) const;
     std::string run_command(std::string command, std::int64_t timeout_seconds,
                             const ApproveCommand& approve, const std::function<bool()>& cancelled = {},
                             ShellSandbox sandbox = ShellSandbox::Off, CommandOrigin origin = CommandOrigin::Model,

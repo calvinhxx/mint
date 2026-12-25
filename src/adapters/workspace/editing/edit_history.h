@@ -3,6 +3,7 @@
 #include "checkpoints/checkpoints.h"
 #include "edit_file.h"
 #include "workspace/edit.h"
+#include "workspace/worker_batch.h"
 
 #include <deque>
 #include <stdexcept>
@@ -35,6 +36,8 @@ public:
     void check_new_edit(const std::filesystem::path& path, std::size_t size) const;
     bool commit(const std::filesystem::path& path, bool create, edit_file::Snapshot before,
                 std::string after, const std::function<void()>& confirm, const std::function<bool()>& cancelled);
+    void publish_workers(const std::vector<WorkerFile>& files, const ApproveEdit& approve,
+                         const std::function<void()>& verify, const std::function<bool()>& cancelled);
 
 private:
     // Approval and cancellation callbacks must not replace the checkpoint being reviewed.

@@ -13,6 +13,9 @@ mint_add_library(mint_workspace
     editing/edit_history.cpp
     editing/hunk_merge.cpp
     editing/hunk_undo.cpp
+    editing/worker_batch.cpp
+    editing/worker_drafts.cpp
+    editing/worker_merge.cpp
     files/glob.cpp
     files/path_index.cpp
     files/paths.cpp
