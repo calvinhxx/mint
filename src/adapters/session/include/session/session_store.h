@@ -19,8 +19,13 @@ public:
     std::vector<std::string> recent(std::size_t limit = 100) const;
     std::vector<std::pair<std::string, std::string>> recent_entries(std::size_t limit = 100) const;
     ConversationState open(const std::string& name, bool allow_new = false) const override;
+    // Offline inspection does not bind an endpoint or authorize mutation.
+    // 离线查看不绑定端点，也不会授予修改权限。
+    ConversationState inspect(const std::string& name) const;
     void check_current(const ConversationState& state) const override;
     void save(ConversationState& state, std::string name) const override;
+    std::unique_ptr<TaskLease> acquire_task(const ConversationState& state) const override;
+    void save_progress(ConversationState& state) const override;
     bool remove(const std::string& name) const override;
     std::unique_ptr<EditJournal> edit_journal(ConversationState& state) const override;
     InterruptedTurn load_interrupted(const ConversationState& state) const override;
@@ -32,6 +37,7 @@ private:
     std::string workspace_;
     std::string endpoint_id_;
     std::filesystem::path directory(bool create) const;
+    ConversationState lookup(const std::string& name, bool allow_new, bool check_endpoint) const;
     ConversationState load(const std::filesystem::path& file, bool check_endpoint) const;
 };
 

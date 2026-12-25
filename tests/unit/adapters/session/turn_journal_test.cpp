@@ -12,12 +12,14 @@
 #include <nlohmann/json.hpp>
 
 #include <cerrno>
-#include <csignal>
 #include <cstdlib>
 #include <fstream>
 #include <stdexcept>
+#ifndef _WIN32
+#include <csignal>
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
 
 namespace {
 using namespace mint;
@@ -137,6 +139,7 @@ void approval_limits() {
     check(store.load_checkpoints(store.open("limits")).turns.at(0).commands == limit);
 }
 
+#ifndef _WIN32
 // Interrupt only the isolated child. No production fault injection or timing window is needed.
 // 只终止隔离的子进程，无需在生产代码中注入故障或依赖时序。
 class Interrupt final : public EditJournal {
@@ -217,6 +220,7 @@ void interruption(Point point, bool create, bool replace = false) {
     check(history->undo(0, approve).starts_with("Undid checkpoint #1"));
     check(create ? !fs::exists(path) : read_bytes(path) == "draft");
 }
+#endif
 
 } // namespace（匿名命名空间）
 
@@ -226,10 +230,14 @@ int main() {
     approval_failure(false);
     approval_failure(true);
     approval_limits();
+#ifndef _WIN32
+    // Crash-recovery subtests rely on POSIX fork()/SIGKILL.
+    // 崩溃恢复子测试依赖 POSIX 的 fork()/SIGKILL。
     for (const bool create : {true, false}) {
         interruption(Point::Staged, create);
         interruption(Point::Published, create);
         interruption(Point::Published, create, true);
         interruption(Point::Recorded, create);
     }
+#endif
 }

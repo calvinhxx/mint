@@ -25,6 +25,7 @@ struct StoredFiles final : SessionMetadata {
     StoredFiles() = default;
     StoredFiles(std::string id, JournalIndex index) : checkpoint_id(std::move(id)), journal(std::move(index)) {}
     std::string endpoint_id;
+    bool inspection_only = false;
     std::string checkpoint_id;
     JournalIndex journal;
     bool has_checkpoints() const noexcept override { return !checkpoint_id.empty(); }

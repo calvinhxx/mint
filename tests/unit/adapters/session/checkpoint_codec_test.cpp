@@ -142,7 +142,8 @@ void recovery_record() {
 
 void validation() {
     for (const auto* path : {"", "/", "/tmp/name", ".", "..", "../away", "x/../escape", "x/./leaf",
-                             "x//leaf", "x/", ".git/config", "src/.env", "a\nb", "a\tb", "\xe2\x80\xae", "\xff"})
+                             "x//leaf", "x/", ".git/config", "src/.env", ".gitignore/child", ".github/.env",
+                             ".github/../file", ".mint/settings.json", "a\nb", "a\tb", "\xe2\x80\xae", "\xff"})
         invalid_archive([&](auto& a) { a.turns[1].files[0].path = path; });
     invalid_archive([](auto& a) { a.turns[1].files[0].path.assign(1025, 'a'); });
     invalid_archive([](auto& a) { a.turns[1].files[0].version.assign(513, 'a'); });

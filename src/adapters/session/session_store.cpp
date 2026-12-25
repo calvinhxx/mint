@@ -18,6 +18,11 @@ namespace {
 
 using snapshot_codec::invalid;
 
+const ConversationState& require_opened(const ConversationState& state) {
+    if (stored_files(state).inspection_only) throw std::runtime_error("Open this session before editing it.");
+    return state;
+}
+
 // Stable path components avoid exposing names or API URLs in filenames.
 // 用稳定的标识符构造路径，避免在文件名中暴露会话名称或 API 地址。
 std::string tag(std::string_view text) {
@@ -28,6 +33,15 @@ std::string filename(const std::string& name) {
     snapshot_codec::validate_name(name);
     return "s-" + tag(name) + ".json";
 }
+
+// The OS releases this per-session lock on process exit. The path stays in place across restarts.
+// 操作系统在进程退出时释放会话专属锁，重启时保留同一锁文件。
+struct FileTaskLease final : TaskLease {
+    FileTaskLease(const fs::path& directory, const std::string& leaf)
+        : lock(directory, fs::path(leaf).replace_extension(".task-lock"),
+               "A task is already active in this session.") {}
+    session_file::Lock lock;
+};
 
 bool present(const fs::path& path) {
     std::error_code error;
@@ -86,7 +100,7 @@ fs::path SessionStore::directory(bool create) const {
     const auto dir = sessions / ("." + tag(workspace_));
     for (const auto& path : {home, sessions, dir}) {
         if (!create && !present(path)) return {};
-        session_file::ensure_directory(path);
+        session_file::ensure_directory(path, create);
     }
     return dir;
 }
@@ -100,18 +114,27 @@ ConversationState SessionStore::load(const fs::path& file, bool check_endpoint) 
 }
 
 ConversationState SessionStore::open(const std::string& name, bool allow_new) const {
+    return lookup(name, allow_new, true);
+}
+
+ConversationState SessionStore::inspect(const std::string& name) const {
+    return lookup(name, false, false);
+}
+
+ConversationState SessionStore::lookup(const std::string& name, bool allow_new, bool check_endpoint) const {
     const auto leaf = filename(name);
     const auto dir = directory(allow_new);
     if (dir.empty() || !present(dir / leaf)) {
         if (allow_new) return {Session{}, name, 0};
         throw std::runtime_error("Session not found in this workspace.");
     }
-    auto result = load(dir / leaf, true);
+    auto result = load(dir / leaf, check_endpoint);
     if (result.name != name) invalid();
     return result;
 }
 
 void SessionStore::check_current(const ConversationState& state) const {
+    require_opened(state);
     if (state.requires_resume) throw std::runtime_error("Session sync uncertain. Resume " + state.name + " first.");
     if (state.name.empty()) return;
     const auto previous = open(state.name, state.revision == 0);
@@ -137,6 +160,7 @@ CheckpointArchive read_archive(const fs::path& session, const std::string& id, c
 } // namespace（匿名命名空间）
 
 CheckpointArchive SessionStore::load_checkpoints(const ConversationState& state) const {
+    require_opened(state);
     if (!state.has_checkpoints()) return {};
     const auto dir = directory(false);
     if (dir.empty()) throw std::runtime_error("Missing checkpoint storage.");
@@ -148,7 +172,7 @@ class SessionStore::Update final : public CheckpointUpdate {
 public:
     Update(const SessionStore& store, ConversationState& state, std::string name)
         : store_(store), state_(state), name_(std::move(name)),
-          revision_(state_.name == name_ ? state_.revision : 0),
+          revision_(require_opened(state_).name == name_ ? state_.revision : 0),
           file_(store.directory(true) / filename(name_)), lock_(file_.parent_path()) {
         if (state_.requires_resume || revision_) store_.check_current(state_);
         else if (present(file_))
@@ -263,7 +287,27 @@ void SessionStore::save(ConversationState& state, std::string name) const {
     else update.save_chat(stored_files(state).checkpoint_id);
 }
 
+std::unique_ptr<TaskLease> SessionStore::acquire_task(const ConversationState& state) const {
+    require_opened(state);
+    const auto leaf = filename(state.name);
+    auto lease = std::make_unique<FileTaskLease>(directory(true), leaf);
+    check_current(state);
+    return lease;
+}
+
+void SessionStore::save_progress(ConversationState& state) const {
+    if (state.name.empty() || !state.session.paused() || !state.session.paused()->durable)
+        throw std::runtime_error("Durable progress requires a named session with an active task.");
+    if (state.undo) throw std::runtime_error("Resume the interrupted undo before saving progress.");
+    // The same index owns both generations. A worker update must never finalize a pending edit.
+    // 同一索引保存两类进度，子任务更新不得提前结束尚未提交的编辑。
+    Update update(*this, state, state.name);
+    const auto& files = stored_files(state);
+    update.save_chat(files.checkpoint_id, files.journal);
+}
+
 std::unique_ptr<EditJournal> SessionStore::edit_journal(ConversationState& state) const {
+    require_opened(state);
     if (state.undo) throw std::runtime_error("Resume the interrupted undo before editing.");
     if (state.has_interrupted_edits()) throw std::runtime_error("Resume the interrupted turn before editing.");
     const auto path = directory(true) / filename(state.name);
@@ -275,6 +319,7 @@ std::unique_ptr<EditJournal> SessionStore::edit_journal(ConversationState& state
 }
 
 InterruptedTurn SessionStore::load_interrupted(const ConversationState& state) const {
+    require_opened(state);
     const auto dir = directory(false);
     if (dir.empty()) throw std::runtime_error("Missing recovery storage.");
     return turn_journal::read(dir / filename(state.name),
@@ -285,6 +330,7 @@ bool SessionStore::remove(const std::string& name) const {
     const auto leaf = filename(name);
     const auto dir = directory(false);
     if (dir.empty()) return false;
+    const FileTaskLease idle(dir, leaf);
     session_file::Lock lock(dir);
     const auto file = dir / leaf;
     if (!present(file)) return false;

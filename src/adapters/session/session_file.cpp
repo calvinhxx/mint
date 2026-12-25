@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <random>
 #include <stdexcept>
 #include <thread>
@@ -16,6 +17,9 @@
 #include <fcntl.h>
 #include <sys/file.h>
 #include <sys/stat.h>
+#ifdef __linux__
+#include <sys/statfs.h>
+#endif
 #include <unistd.h>
 #endif
 
@@ -90,16 +94,16 @@ struct Temporary {
 
 } // namespace（匿名命名空间）
 
-void ensure_directory(const fs::path& directory) {
+void ensure_directory(const fs::path& directory, bool create) {
     // A trailing separator would make lstat follow a directory symlink.
     // 末尾的分隔符会让 lstat 跟随目录符号链接。
     const auto path = directory.has_filename() ? directory : directory.parent_path();
 #ifdef _WIN32
-    if (CreateDirectoryW(path.c_str(), nullptr)) return;
+    if (create && CreateDirectoryW(path.c_str(), nullptr)) return;
     const auto attributes = GetFileAttributesW(path.c_str());
     if ((attributes & FILE_ATTRIBUTE_DIRECTORY) && !(attributes & FILE_ATTRIBUTE_REPARSE_POINT)) return;
 #else
-    if (::mkdir(path.c_str(), 0700) == 0) {
+    if (create && ::mkdir(path.c_str(), 0700) == 0) {
         File parent(::open(path.parent_path().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
         if (parent.handle == invalid || !platform::sync_descriptor(parent.handle))
             throw std::runtime_error("Cannot sync new session directory.");
@@ -107,8 +111,20 @@ void ensure_directory(const fs::path& directory) {
     }
     struct stat info{};
     if (::lstat(path.c_str(), &info) == 0 && S_ISDIR(info.st_mode)) {
-        if (info.st_uid != ::geteuid() || (info.st_mode & 0022))
-            throw std::runtime_error("Use a session directory owned by you and writable only by you.");
+        if (info.st_uid != ::geteuid() || (info.st_mode & 0022)) {
+            std::string message = "Use a session directory owned by you and writable only by you.";
+#ifdef __linux__
+            // Detect WSL2 DrvFS (9P) mounts where POSIX mode bits cannot be restricted without metadata.
+            // 检测 WSL2 DrvFS (9P) 挂载点，未启用 metadata 时无法收紧 POSIX 权限位。
+            if (info.st_mode & 0022) {
+                struct statfs fs_info{};
+                constexpr decltype(fs_info.f_type) v9fs_magic = 0x01021997;
+                if (::statfs(path.c_str(), &fs_info) == 0 && fs_info.f_type == v9fs_magic)
+                    message += " On WSL2, move MINT_HOME to a Linux directory such as ~/.mint or mount DrvFS with metadata.";
+            }
+#endif
+            throw std::runtime_error(message);
+        }
         return;
     }
 #endif
@@ -117,7 +133,7 @@ void ensure_directory(const fs::path& directory) {
 
 // Keep the lock file in place so competing writers always lock the same file.
 // 保留锁文件，确保并发写入者始终锁定同一个文件。
-Lock::Lock(const fs::path& directory, const fs::path& leaf) {
+Lock::Lock(const fs::path& directory, const fs::path& leaf, std::string_view conflict) {
     const auto path = directory / leaf;
     // Retry short publication conflicts only. A live writer must still block recovery.
     // 仅对短暂的发布锁冲突进行重试。仍在写入的进程必须阻止恢复。
@@ -126,14 +142,21 @@ Lock::Lock(const fs::path& directory, const fs::path& leaf) {
 #ifdef _WIN32
         File file(CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS,
                               FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
-        if (file.handle == invalid && GetLastError() == ERROR_SHARING_VIOLATION) continue;
+        if (file.handle == invalid && GetLastError() == ERROR_SHARING_VIOLATION) {
+            if (!conflict.empty()) throw std::runtime_error(std::string(conflict));
+            continue;
+        }
         if (file.handle == invalid || !regular_file(file.handle)) break;
 #else
         File file(::open(path.c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_NOCTTY | O_CLOEXEC, 0600));
         if (file.handle == invalid && errno == EINTR) continue;
         if (file.handle == invalid || !regular_file(file.handle)) break;
         if (::flock(file.handle, LOCK_EX | LOCK_NB) != 0) {
-            if (errno == EWOULDBLOCK || errno == EINTR) continue;
+            if (errno == EINTR) continue;
+            if (errno == EWOULDBLOCK) {
+                if (!conflict.empty()) throw std::runtime_error(std::string(conflict));
+                continue;
+            }
             break;
         }
 #endif
@@ -145,24 +168,43 @@ Lock::Lock(const fs::path& directory, const fs::path& leaf) {
 
 Lock::~Lock() { close_file(handle_); }
 
-// Pin the inode from the validated read until cleanup under the same session lock.
+// Pin the file identity from the validated read until cleanup under the same session lock.
 // 在同一会话锁内，从校验读取到清理都持有原始文件句柄。
 struct Source {
-#ifndef _WIN32
+#ifdef _WIN32
+    FILE_ID_INFO id{};
+    FILE_BASIC_INFO basic{};
+    FILE_STANDARD_INFO standard{};
+#else
     struct stat initial{};
+#endif
     Handle pinned = invalid;
     ~Source() { if (pinned != invalid) close_file(pinned); }
-#endif
 };
 
 bool unchanged(const fs::path& path, const ReadReceipt& receipt) noexcept {
+    if (!receipt) return false;
 #ifdef _WIN32
-    static_cast<void>(path);
-    static_cast<void>(receipt);
-    return false;
+    File file(CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES,
+                          FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                          nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+    if (file.handle == invalid || !regular_file(file.handle)) return false;
+    FILE_ID_INFO id{};
+    FILE_BASIC_INFO basic{};
+    FILE_STANDARD_INFO standard{};
+    if (!GetFileInformationByHandleEx(file.handle, FileIdInfo, &id, sizeof(id)) ||
+        !GetFileInformationByHandleEx(file.handle, FileBasicInfo, &basic, sizeof(basic)) ||
+        !GetFileInformationByHandleEx(file.handle, FileStandardInfo, &standard, sizeof(standard)))
+        return false;
+    return receipt->id.VolumeSerialNumber == id.VolumeSerialNumber &&
+           std::memcmp(&receipt->id.FileId, &id.FileId, sizeof(id.FileId)) == 0 &&
+           receipt->standard.EndOfFile.QuadPart == standard.EndOfFile.QuadPart &&
+           receipt->basic.ChangeTime.QuadPart == basic.ChangeTime.QuadPart &&
+           receipt->basic.LastWriteTime.QuadPart == basic.LastWriteTime.QuadPart &&
+           standard.NumberOfLinks == 1;
 #else
     struct stat current{};
-    if (!receipt || ::lstat(path.c_str(), &current) != 0) return false;
+    if (::lstat(path.c_str(), &current) != 0) return false;
     const auto& before = receipt->initial;
     if (before.st_dev != current.st_dev || before.st_ino != current.st_ino ||
         before.st_size != current.st_size || current.st_nlink != 1) return false;
@@ -186,15 +228,25 @@ std::string read(const fs::path& path, std::size_t max_bytes, ReadReceipt* recei
     if (file.handle == invalid || !regular_file(file.handle))
         throw std::runtime_error("Cannot open regular session file");
 
-#ifndef _WIN32
     if (receipt) {
         auto source = std::make_shared<Source>();
+#ifdef _WIN32
+        HANDLE duplicated = invalid;
+        if (GetFileInformationByHandleEx(file.handle, FileIdInfo, &source->id, sizeof(source->id)) &&
+            GetFileInformationByHandleEx(file.handle, FileBasicInfo, &source->basic, sizeof(source->basic)) &&
+            GetFileInformationByHandleEx(file.handle, FileStandardInfo, &source->standard, sizeof(source->standard)) &&
+            DuplicateHandle(GetCurrentProcess(), file.handle, GetCurrentProcess(), &duplicated,
+                            0, FALSE, DUPLICATE_SAME_ACCESS)) {
+            source->pinned = duplicated;
+            *receipt = std::move(source);
+        }
+#else
         if (::fstat(file.handle, &source->initial) == 0) {
             source->pinned = ::fcntl(file.handle, F_DUPFD_CLOEXEC, 0);
             if (source->pinned != invalid) *receipt = std::move(source);
         }
-    }
 #endif
+    }
     std::string data;
     char buffer[16384];
     for (;;) {

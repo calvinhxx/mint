@@ -4,6 +4,7 @@
 #include "support/environment.h"
 #include "support/temp_dir.h"
 
+#ifndef _WIN32
 #include <cerrno>
 #include <csignal>
 #include <cstdlib>
@@ -446,3 +447,8 @@ int main() {
         scenario(remove_first, Point::Published, 1, UserChange::Replaced);
     }
 }
+#else
+// Crash-recovery undo tests rely on POSIX fork(), SIGKILL, and inode stat().
+// 崩溃恢复撤销测试依赖 POSIX 的 fork()、SIGKILL 与 inode stat()。
+int main() { return 0; }
+#endif

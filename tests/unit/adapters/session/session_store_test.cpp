@@ -3,6 +3,7 @@
 #include "session/session_store.h"
 #include "support/check.h"
 #include "support/environment.h"
+#include "support/files.h"
 #include "support/temp_dir.h"
 
 #include <algorithm>
@@ -15,6 +16,160 @@
 namespace {
 using mint::test::check;
 using mint::test::expect_error;
+
+void task_leases() {
+    const mint::test::TempDir project("task-lease");
+    const mint::test::EnvVar mint_home("MINT_HOME", project.path / "state");
+    const mint::SessionStore store(project.path, "local");
+    const mint::SessionStore peer(project.path, "local");
+    const mint::SessionStore offline(project.path, "");
+    auto state = store.open("work", true);
+    const auto stale = peer.open("work", true);
+    mint::PausedTask task;
+    task.question = "Investigate";
+    task.durable = true;
+    state.session.pause(task);
+    {
+        const auto lease = store.acquire_task(state);
+        check(lease != nullptr);
+        check(expect_error([&] { peer.acquire_task(stale); }).find("active") != std::string::npos);
+        store.save_progress(state);
+        // A fresh reader sees the same revision but cannot restart the live task or delete its index.
+        // 即使另一读取者拿到最新版本，也不能重启正在执行的任务或删除其索引。
+        auto live = peer.open("work");
+        check(live.revision == state.revision);
+        check(expect_error([&] { peer.acquire_task(live); }).find("active") != std::string::npos);
+        check(expect_error([&] { peer.remove("work"); }).find("active") != std::string::npos);
+        check(offline.inspect("work").revision == state.revision);
+        const auto other = peer.acquire_task(peer.open("other", true));
+        store.save_progress(state);
+        check(other && offline.inspect("work").revision == 2);
+    }
+    // A failed revision check must release its lease so a fresh snapshot can take over.
+    // 版本复核失败后必须释放任务锁，让最新快照接管执行。
+    check(expect_error([&] { peer.acquire_task(stale); }).find("changed") != std::string::npos);
+    auto inspected = offline.inspect("work");
+    expect_error([&] { store.acquire_task(inspected); });
+    auto lease = peer.acquire_task(peer.open("work"));
+    check(lease != nullptr);
+    lease.reset();
+    check(peer.remove("work"));
+}
+
+void durable_tasks() {
+    namespace fs = std::filesystem;
+    const mint::test::TempDir project("durable");
+    const auto home = project.path / "state";
+    const mint::test::EnvVar mint_home("MINT_HOME", home);
+    const mint::SessionStore store(project.path, "local");
+    const mint::SessionStore offline(project.path, "");
+    expect_error([&] { offline.inspect("missing"); });
+    check(!fs::exists(home));
+    auto state = store.open("work", true);
+    expect_error([&] { store.save_progress(state); });
+    mint::PausedTask task;
+    task.question = "Review the implementation";
+    state.session.pause(task);
+    expect_error([&] { store.save_progress(state); });
+    store.save(state, state.name);
+    auto old = store.open(state.name);
+    check(old.revision == 1 && !old.session.paused()->durable && old.session.paused()->workers.empty());
+
+    task.durable = true;
+    state.session.pause(task);
+    store.save_progress(state);
+    auto stale = store.open(state.name);
+    check(stale.revision == 2 && stale.session.paused()->durable && stale.session.paused()->workers.empty());
+    state.session.remember("plan this", "proposal");
+    state.session.await_approval(true);
+    task.proposal = state.session.proposal_key(0);
+    task.workers = {{"review", "审阅实现", "completed", "Reviewed.\n", {}, 1, 2, 3},
+                    {"followup", "Check tests", "running", "", {"review"}, 2, 1, 0}};
+    task.actions = {123, 456};
+    state.session.pause(task);
+    store.save_progress(state);
+    check(state.revision == 3 && state.session.awaiting_approval());
+    expect_error([&] { store.save_progress(stale); });
+    auto restored = store.open(state.name);
+    auto undoing = restored;
+    undoing.undo.emplace();
+    expect_error([&] { store.save_progress(undoing); });
+    check(!restored.session.awaiting_approval() && restored.session.paused()->proposal == task.proposal);
+    check(restored.session.paused()->workers == task.workers && restored.session.paused()->actions == task.actions);
+    auto later = restored;
+    later.session.remember("new question", "another proposal");
+    later.session.await_approval(true);
+    store.save(later, "later");
+    check(store.open("later").session.awaiting_approval());
+    check(store.remove("later"));
+    expect_error([&] { offline.open(state.name); });
+    auto inspected = offline.inspect(state.name);
+    check(inspected.revision == 3 && inspected.session.paused()->workers == task.workers);
+    expect_error([&] { offline.save(inspected, "copy"); });
+    expect_error([&] { store.save_progress(inspected); });
+    expect_error([&] { store.edit_journal(inspected); });
+    expect_error([&] { store.checkpoint_update(inspected, "copy"); });
+
+    // Reject invalid progress before publishing, as well as invalid snapshots read from disk.
+    // 发布前拒绝无效进度，读取磁盘上的无效快照时也必须拒绝。
+    auto bad = restored;
+    task.plan_only = true;
+    bad.session.pause(task);
+    expect_error([&] { store.save_progress(bad); });
+    task.plan_only = false;
+    task.workers.front().report.clear();
+    bad.session.pause(task);
+    expect_error([&] { store.save_progress(bad); });
+    store.check_current(restored);
+    fs::path index;
+    for (const auto& entry : fs::recursive_directory_iterator(home))
+        if (entry.path().extension() == ".json") index = entry.path();
+    const auto bytes = mint::test::read_bytes(index);
+    const auto corrupt = [&](std::string_view before, std::string_view after) {
+        auto broken = bytes;
+        const auto pos = broken.find(before);
+        check(pos != broken.npos);
+        broken.replace(pos, before.size(), after);
+        mint::test::write_file(index, broken);
+        expect_error([&] { store.open("work"); });
+    };
+    corrupt(R"("durable":true)", R"("durable":false)");
+    corrupt(R"("durable":true)", R"("durable":false,"durable":true)");
+    corrupt(R"("attempts":1)", R"("attempts":0,"attempts":1)");
+    corrupt(R"("workers":)", R"("unknown":)");
+    corrupt(R"("status":"completed")", R"("status":"failed")");
+    corrupt(R"("attempts":1)", R"("attempts":-1)");
+    corrupt(R"("calls":3)", R"("calls":18446744073709551615)");
+    corrupt(R"("profile_key":0)", R"("profile_key":-1)");
+    corrupt(R"("profile_key":0)", R"("profile_key":42)");
+    corrupt(R"("agent":"")", R"("agent":"bad name")");
+    corrupt(R"("requests":2)", R"("requests":2,"extra":1)");
+    corrupt(R"("depends_on":["review"])", R"("depends_on":["followup"])");
+    corrupt(R"("depends_on":["review"])", R"("depends_on":[false])");
+    mint::test::write_file(index, bytes);
+
+    // Saving a running task must preserve both the archive and an in-flight journal generation.
+    // 保存运行中任务时，必须同时保留已有存档和进行中的日志版本。
+    store.checkpoint_update(restored, "work")->publish({2, {{1, 0, {{"note", true, "", "v1", "id"}}}}});
+    auto journal = store.edit_journal(restored);
+    journal->prepare({"note", false, "v1", "v2", "staged"}, 0, 1);
+    auto before = store.open("work");
+    store.save_progress(restored);
+    expect_error([&] { store.save_progress(before); });
+    check(offline.inspect("work").has_interrupted_edits());
+    check(store.load_checkpoints(restored).turns.front().files.front().after == "v1");
+    journal->applied("version");
+    store.save_progress(restored);
+    journal.reset();
+    auto current = store.open("work");
+    const auto turn = store.load_interrupted(current);
+    check(turn.applied.size() == 1 && turn.applied.front().after == "v2" && turn.commands == 1);
+    check(current.session.paused()->workers == restored.session.paused()->workers);
+    store.checkpoint_update(current, "work")->publish({2, {}});
+    current.session.discard_pause();
+    store.save(current, "work");
+    check(!store.open("work").session.paused());
+}
 
 void model_efforts(const std::filesystem::path& home) {
     using mint::load_model_effort;
@@ -225,6 +380,8 @@ void checkpoints(const mint::SessionStore& store, const std::filesystem::path& h
 } // namespace（匿名命名空间）
 
 int main() {
+    task_leases();
+    durable_tasks();
     const mint::test::TempDir temp("session-store");
     // Keep the file store entirely inside this test process's temporary home.
     // 文件存储仅使用当前测试进程的临时目录。

@@ -21,6 +21,12 @@ struct SessionMetadata {
     virtual bool has_interrupted_edits() const noexcept = 0;
 };
 
+// Hold ownership across inference, side effects and final publication, independently of the short index lock.
+// 在推理、副作用和最终发布期间持续持有任务所有权，与短期索引锁相互独立。
+struct TaskLease {
+    virtual ~TaskLease() = default;
+};
+
 struct ConversationState {
     Session session;
     std::string name;
@@ -64,6 +70,14 @@ public:
     virtual ConversationState open(const std::string& name, bool allow_new = false) const = 0;
     virtual void check_current(const ConversationState& state) const = 0;
     virtual void save(ConversationState& state, std::string name) const = 0;
+    virtual std::unique_ptr<TaskLease> acquire_task(const ConversationState&) const {
+        throw std::runtime_error("Durable task locking is unavailable.");
+    }
+    // Publish a durable task while preserving the current edit journal and archive.
+    // 发布持久任务进度，同时保留当前编辑日志和检查点存档。
+    virtual void save_progress(ConversationState&) const {
+        throw std::runtime_error("Durable task storage is unavailable.");
+    }
     virtual bool remove(const std::string&) const {
         throw std::runtime_error("Session deletion is unavailable.");
     }

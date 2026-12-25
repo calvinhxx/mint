@@ -15,7 +15,7 @@ struct PublishedError : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
 
-void ensure_directory(const std::filesystem::path& path);
+void ensure_directory(const std::filesystem::path& path, bool create = true);
 struct Source;
 using ReadReceipt = std::shared_ptr<const Source>;
 std::string read(const std::filesystem::path& path, std::size_t max_bytes, ReadReceipt* receipt = nullptr);
@@ -24,7 +24,8 @@ void replace(const std::filesystem::path& path, std::string_view data, bool crea
 
 class Lock {
 public:
-    explicit Lock(const std::filesystem::path& directory, const std::filesystem::path& leaf = ".lock");
+    explicit Lock(const std::filesystem::path& directory, const std::filesystem::path& leaf = ".lock",
+                  std::string_view conflict = {});
     ~Lock();
     Lock(const Lock&) = delete;
     Lock& operator=(const Lock&) = delete;
