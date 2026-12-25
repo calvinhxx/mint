@@ -54,6 +54,13 @@ StdioRpcTransport::StdioRpcTransport(const std::vector<std::string>& argv, std::
                                      StdioFraming framing, std::initializer_list<const char*> extra_env)
     : process_(argv, std::string(label), extra_env), label_(label), framing_(framing) {}
 
+std::chrono::milliseconds StdioRpcTransport::remaining(StdioProcess::Clock::time_point deadline) const {
+    using namespace std::chrono;
+    const auto left = ceil<milliseconds>(deadline - StdioProcess::Clock::now());
+    if (left <= milliseconds::zero()) throw StdioTimeout("Timed out waiting for " + label_ + " response.");
+    return left;
+}
+
 void StdioRpcTransport::write_frame(std::string_view payload, std::chrono::milliseconds timeout,
                                     const std::function<bool()>& cancelled) {
     if (framing_ == StdioFraming::Line) {

@@ -60,6 +60,7 @@ PRIVATE = {
 INFRA_IMPORTS = {
     "logging/options.cpp": {"platform/paths.h"},
     "stdio/process_posix.cpp": {"core/cancellation.h", "platform/child_process.h"},
+    "stdio/process_windows.cpp": {"core/cancellation.h", "platform/windows_process.h"},
     "transport/http/http.cpp": {"core/cancellation.h"},
     "transport/http/transfer.cpp": {"core/cancellation.h"},
 }
@@ -75,22 +76,29 @@ INTERNALS = {
         "openai": {"common"}, "openai_chat": {"common"}, "anthropic": {"common"}, "google": {"common"},
     },
     "workspace": {
-        "files": set(), "context": {"files"}, "editing": {"files"}, "process": set(),
+        "files": set(), "context": {"files"}, "editing": {"files"}, "process": {"files"},
     },
 }
 NATIVE = {
+    "transport/http/windows_proxy.cpp",
     "platform/keychain_macos.cpp",
+    "platform/keychain_windows.cpp", "platform/keychain_linux.cpp",
+    "platform/desktop_windows.cpp", "platform/desktop_posix.cpp",
+    "platform/process/windows_process.cpp", "workspace/process/shell_process_windows.cpp",
     "platform/publication.cpp", "platform/process/child_process_posix.cpp", "platform/process/pipe_posix.cpp",
     "cli/terminal/console_posix.cpp", "cli/terminal/console_windows.cpp",
     "cli/terminal/terminal_posix.cpp", "cli/terminal/terminal_windows.cpp",
-    "workspace/process/shell_process.cpp", "workspace/editing/edit_file.cpp", "workspace/context/project_instructions.cpp",
+    "cli/terminal/turn_input_windows.cpp",
+    "workspace/process/shell_process.cpp", "workspace/process/sandbox_linux.cpp",
+    "workspace/editing/edit_file.cpp", "workspace/editing/edit_file_windows.cpp",
+    "workspace/context/project_instructions.cpp",
     "providers/catalog/models_dev_cache.cpp", "session/session_file.cpp",
     "stdio/process_posix.cpp",
 }
 # The entry point, argv type and opaque lock handle need platform types, not native API headers.
 # 入口、命令行参数类型和不透明锁句柄只需区分平台类型，无需引入原生 API 头文件。
 ABI = {"app/main.cpp", "cli/include/cli/cli_options.h", "cli/include/cli/console.h", "session/session_file.h",
-       "platform/include/platform/publication.h", "logging/log.cpp"}
+       "platform/include/platform/publication.h", "workspace/process/shell_process.h", "logging/log.cpp"}
 NATIVE_HEADER = re.compile(
     r"(?:sys/|mach/|mach-o/|corefoundation/|security/|darwin/|linux/|"
     r"(?:windows|winbase|winsock2?|wincon|processthreadsapi|consoleapi|io|direct|process|"
@@ -168,7 +176,7 @@ def include_error(path: str, header: str, quoted: bool = False) -> str | None:
     if module == "cli" and public and target == "protocol" and name != "protocol/events.h":
         return "dependency: keep the server request parser out of public CLI headers"
     if module == "protocol" and target in {"core", "runtime"} and name not in {
-            "core/tool.h", "runtime/event.h", "runtime/result.h"}:
+            "core/agent_profile.h", "core/tool.h", "runtime/event.h", "runtime/result.h"}:
         return "dependency: the protocol adapter consumes data, not a live runtime"
     if module == "app":
         if target == "cli" and name.partition("/")[2].partition("/")[0] in INTERNALS["cli"]:

@@ -1,4 +1,5 @@
 #include "transport/http.h"
+#include "http/windows_proxy.h"
 #include "core/cancellation.h"
 #include "support/check.h"
 
@@ -16,6 +17,22 @@ void rejected(std::string_view expected, const auto& operation,
 
 int main() {
     using mint::HttpClient;
+#ifdef _WIN32
+    using mint::http::select_windows_proxy;
+    using mint::test::check;
+    constexpr auto host = "api.openai.com";
+    constexpr auto proxy = L"127.0.0.1:7890";
+    check(select_windows_proxy(host, proxy, L"<local>;localhost;127.*") == "http://127.0.0.1:7890");
+    check(select_windows_proxy("generativelanguage.googleapis.com", L"[::1]:443", L"") == "http://[::1]:443");
+    for (const auto* rule : {L"*", L"*.openai.com", L"localhost;API.OPENAI.COM", L"api.openai.com:443",
+                             L"https://api.openai.com", L"127.*; *.openai.com:443"})
+        check(select_windows_proxy(host, proxy, rule).empty());
+    for (const auto* spec : {L"127.0.0.1:0", L"localhost:65536", L"localhost:1/path", L"user@localhost:123",
+                             L"127.0.0.1:abc", L"example.org:3128", L"http=127.0.0.1:80;https=127.0.0.1:443"})
+        check(select_windows_proxy(host, spec, L"").empty());
+    check(select_windows_proxy("api.openai.com.example.org", proxy, L"").empty());
+    check(select_windows_proxy("127.0.0.1", proxy, L"").empty());
+#endif
     const std::string local = "http://127.0.0.1:1/v1/";
     HttpClient::validate_base_url(local, true);
     HttpClient::validate_base_url("https://example.invalid/v1");

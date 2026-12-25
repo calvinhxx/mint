@@ -1,5 +1,6 @@
 #include "stdio/process.h"
 
+#include <filesystem>
 #include <stdexcept>
 #include <utility>
 
@@ -10,6 +11,7 @@ std::vector<std::string> split_server_command(std::string_view command_line, std
     std::string current;
     bool in_token = false;
     char quote = '\0';
+    constexpr bool windows_paths = std::filesystem::path::preferred_separator == '\\';
 
     // Validate the whole string, including bytes consumed by an escape.
     // 校验整个字符串，包括转义符后会被直接读取的字节。
@@ -26,7 +28,8 @@ std::vector<std::string> split_server_command(std::string_view command_line, std
                 if (i + 1 >= command_line.size())
                     throw std::runtime_error(std::string(label) + " server command ends with a dangling escape.");
                 const char next = command_line[++i];
-                if (next == '"' || next == '\\' || next == '$' || next == '`') current.push_back(next);
+                if (next == '"' || (next == '\\' && !(windows_paths && current.empty())) ||
+                    (!windows_paths && (next == '$' || next == '`'))) current.push_back(next);
                 else {
                     current.push_back('\\');
                     current.push_back(next);
@@ -50,7 +53,11 @@ std::vector<std::string> split_server_command(std::string_view command_line, std
         } else if (ch == '\\') {
             if (i + 1 >= command_line.size())
                 throw std::runtime_error(std::string(label) + " server command ends with a dangling escape.");
-            current.push_back(command_line[++i]);
+            // Bare Windows paths contain literal separators. Keep explicit quote and space escapes.
+            // Windows 裸路径含字面反斜杠，仍支持显式转义引号和空格。
+            const char next = command_line[i + 1];
+            if (windows_paths && next != ' ' && next != '"' && next != '\'') current.push_back('\\');
+            else current.push_back(command_line[++i]);
         } else {
             current.push_back(ch);
         }

@@ -1,9 +1,10 @@
 #include "stdio/process.h"
 #include "stdio/rpc_transport.h"
 
+#include <filesystem>
 #include <stdexcept>
 
-#if __has_include("core/cancellation.h") || __has_include("platform/child_process.h")
+#if __has_include("core/cancellation.h") || __has_include("platform/child_process.h") || __has_include("platform/windows_process.h")
 #error "The stdio target exposed private process dependencies"
 #endif
 
@@ -25,6 +26,13 @@ int main() {
     const auto args = mint::split_server_command(R"(  'my server' "" "$HOME" a\ b 'a\b'  )", "Example");
     if (args != std::vector<std::string>{"my server", "", "$HOME", "a b", "a\\b"})
         throw std::logic_error("Server arguments must preserve empty and literal values");
+    if constexpr (std::filesystem::path::preferred_separator == '\\') {
+        const auto paths = mint::split_server_command(
+            R"(C:\tools\server.exe "D:\中文 项目\server.py" "\\host\share\dir" 'C:\x y\' --log=C:\logs\file)", "Example");
+        if (paths != std::vector<std::string>{R"(C:\tools\server.exe)", R"(D:\中文 项目\server.py)",
+                                              R"(\\host\share\dir)", R"(C:\x y\)", R"(--log=C:\logs\file)"})
+            throw std::logic_error("Windows server paths lost a separator");
+    }
     rejected("'' arg");
     rejected("server 'unfinished");
     rejected("server \\");

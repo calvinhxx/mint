@@ -24,6 +24,9 @@ public:
     StdioRpcTransport(const std::vector<std::string>& argv, std::string_view label,
                       StdioFraming framing, std::initializer_list<const char*> extra_env = {});
 
+    // Unsolicited notifications and replies to server requests share the original request deadline.
+    // 主动通知及服务端请求的应答均沿用本次请求的截止时间。
+    std::chrono::milliseconds remaining(StdioProcess::Clock::time_point deadline) const;
     void write_frame(std::string_view payload, std::chrono::milliseconds timeout,
                      const std::function<bool()>& cancelled = {});
     std::string read_frame(std::chrono::milliseconds timeout, std::size_t max_bytes,

@@ -34,6 +34,8 @@ auto item(std::string_view account) {
 
 bool keychain_available() noexcept { return true; }
 
+std::string_view keychain_backend_name() noexcept { return "macOS Keychain"; }
+
 void store_keychain_key(std::string_view account, std::string_view key) {
     auto query = item(account);
     auto bytes = owned(CFDataCreate(nullptr, reinterpret_cast<const UInt8*>(key.data()),
@@ -61,6 +63,15 @@ std::string read_keychain_key(std::string_view account) {
     const auto length = CFDataGetLength(bytes);
     if (length < 1 || length > 4096) throw std::runtime_error("Invalid Keychain item length.");
     return {reinterpret_cast<const char*>(CFDataGetBytePtr(bytes)), static_cast<std::size_t>(length)};
+}
+
+void delete_keychain_key(std::string_view account) {
+    auto query = item(account);
+    const auto status = SecItemDelete(query.get());
+    // Treat missing items as success so deletion stays idempotent.
+    // 将条目不存在视为成功，保证删除操作幂等。
+    if (status != errSecSuccess && status != errSecItemNotFound)
+        throw std::runtime_error("Could not delete this provider key from Keychain.");
 }
 
 } // namespace mint::platform（命名空间结束）

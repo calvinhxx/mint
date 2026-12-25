@@ -1,5 +1,6 @@
 #include "transport/http.h"
 #include "transfer.h"
+#include "windows_proxy.h"
 #include "core/cancellation.h"
 
 #include <algorithm>
@@ -118,7 +119,7 @@ Endpoint public_text_endpoint(const std::string& full_url, bool allow_loopback) 
     return target;
 }
 
-Endpoint endpoint(const std::string& base, const std::string& path) {
+Endpoint endpoint(const std::string& base, const std::string& path, bool resolve_proxy = true) {
     initialize_curl();
     http::Url url(curl_url(), curl_url_cleanup);
     if (!url || base.find('\0') != std::string::npos || base.find_first_of("?# \t\r\n") != std::string::npos ||
@@ -137,7 +138,10 @@ Endpoint endpoint(const std::string& base, const std::string& path) {
     while (prefix.ends_with('/')) prefix.pop_back();
     if (curl_url_set(url.get(), CURLUPART_PATH, (prefix + path).c_str(), 0) != CURLUE_OK)
         throw std::runtime_error("Invalid API path");
-    return {std::move(url), local};
+    std::string proxy;
+    if (resolve_proxy && !local && !has_proxy_env())
+        proxy = http::windows_local_proxy(host);
+    return {std::move(url), local, std::move(proxy)};
 }
 
 void set_query(CURL* curl, const Endpoint& target, QueryParameter query) {
@@ -193,7 +197,7 @@ HttpClient::HttpClient() {
 HttpClient::~HttpClient() = default;
 
 void HttpClient::validate_base_url(const std::string& base_url, bool local_only) {
-    const auto target = endpoint(base_url, "/");
+    const auto target = endpoint(base_url, "/", false);
     if (local_only && !target.local)
         throw std::runtime_error("This request requires a loopback API endpoint.");
 }
@@ -204,6 +208,7 @@ std::string HttpClient::diagnose(const std::string& base_url, bool network,
     const auto target = endpoint(base_url, "/");
     std::string status = part(target.url.get(), CURLUPART_SCHEME) == "https" ? "HTTPS" : "HTTP";
     if (target.local) status += " (loopback proxy bypass)";
+    if (!target.proxy.empty()) status += " (Windows local proxy available)";
     status += std::string("  HTTPS_PROXY=") + presence("https_proxy", "HTTPS_PROXY") +
               " ALL_PROXY=" + presence("all_proxy", "ALL_PROXY") +
               " NO_PROXY=" + presence("no_proxy", "NO_PROXY");
@@ -227,7 +232,11 @@ std::string HttpClient::diagnose(const std::string& base_url, bool network,
     } catch (const Cancelled&) {
         throw;
     } catch (const std::runtime_error& error) {
-        throw std::runtime_error(status + "\nHEAD failed. " + error.what());
+        std::string detail = status + "\nHEAD failed. " + error.what();
+        if (!target.local && std::getenv("WSL_DISTRO_NAME"))
+            detail += "\nIn WSL, check HTTPS_PROXY and wslinfo --networking-mode. "
+                      "Windows loopback proxies need mirrored networking with autoProxy=true (or HTTPS_PROXY).";
+        throw std::runtime_error(std::move(detail));
     }
     const auto elapsed = std::chrono::steady_clock::now() - start;
     return status + "\nHEAD HTTP " + std::to_string(response.status) + " in " +

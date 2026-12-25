@@ -115,7 +115,7 @@ std::string timeout_message(CURL* curl, const char* phase, long limit, long idle
 
 // Only report fixed descriptions and numeric codes. Raw libcurl diagnostics may contain URLs.
 // 只报告固定说明和数字状态码。libcurl 的原始诊断信息可能含有网址。
-std::string failure(CURL* curl, CURLcode result, const TransferOptions& limits) {
+std::string failure(CURL* curl, CURLcode result, const TransferOptions& limits, bool connected) {
     long proxy_status = 0;
     if (curl_easy_getinfo(curl, CURLINFO_HTTP_CONNECTCODE, &proxy_status) == CURLE_OK && proxy_status >= 300)
         return "Proxy tunnel failed (HTTP " + std::to_string(proxy_status) + "). Check proxy access.";
@@ -137,10 +137,13 @@ std::string failure(CURL* curl, CURLcode result, const TransferOptions& limits) 
     case CURLE_SSL_CONNECT_ERROR:
         return "TLS handshake failed. Check TLS support and proxy settings.";
     case CURLE_OPERATION_TIMEDOUT: {
-        // Pre-transfer includes DNS, the proxy tunnel and the TLS handshake.
-        // 传输前阶段包括 DNS 解析、代理隧道建立与 TLS 握手。
+#if LIBCURL_VERSION_NUM < 0x075000
+        // Older libcurl versions lack a callback after the handshake.
+        // 旧版 libcurl 没有握手完成后的回调。
         curl_off_t ready = 0;
-        if (curl_easy_getinfo(curl, CURLINFO_PRETRANSFER_TIME_T, &ready) == CURLE_OK && !ready) {
+        connected = curl_easy_getinfo(curl, CURLINFO_PRETRANSFER_TIME_T, &ready) == CURLE_OK && ready > 0;
+#endif
+        if (!connected) {
             const auto prefix = timeout_message(curl, "connection", limits.connect);
             curl_off_t elapsed = 0;
             if (curl_easy_getinfo(curl, CURLINFO_CONNECT_TIME_T, &elapsed) == CURLE_OK && elapsed > 0)
@@ -201,6 +204,7 @@ struct ResponseSink {
     std::string* redirect_location = nullptr;
     bool verify_public_peer_ip = false;
     bool blocked_peer_ip = false;
+    bool connected = false;
     std::exception_ptr error{};
     std::size_t received = 0;
     std::size_t content_length = 0;
@@ -329,6 +333,9 @@ int prereq_check(void* output, char* conn_primary_ip, char*, int, int) noexcept 
         sink.blocked_peer_ip = true;
         return CURL_PREREQFUNC_ABORT;
     }
+    // libcurl can populate PRETRANSFER_TIME even when a TLS handshake times out.
+    // 即使 TLS 握手超时，libcurl 也可能填入 PRETRANSFER_TIME。
+    sink.connected = true;
     return CURL_PREREQFUNC_OK;
 }
 #endif
@@ -402,6 +409,10 @@ HttpResponse perform(CURL* curl, const Endpoint& target, const std::function<boo
     // Loopback requests must stay on this machine even if a proxy is configured.
     // 即使配置了代理，回环请求也必须留在本机。
     if (target.local) set(CURLOPT_PROXY, "");
+    else if (!target.proxy.empty()) {
+        set(CURLOPT_PROXY, target.proxy.c_str());
+        set(CURLOPT_HEADEROPT, static_cast<long>(CURLHEADER_SEPARATE));
+    }
     set(CURLOPT_FOLLOWLOCATION, 0L);
     set(CURLOPT_SSL_VERIFYPEER, 1L);
     set(CURLOPT_SSL_VERIFYHOST, 2L);
@@ -420,10 +431,8 @@ HttpResponse perform(CURL* curl, const Endpoint& target, const std::function<boo
     set(CURLOPT_WRITEFUNCTION, &receive);
     set(CURLOPT_WRITEDATA, &sink);
 #if LIBCURL_VERSION_NUM >= 0x075000
-    if (limits.verify_public_peer_ip) {
-        set(CURLOPT_PREREQFUNCTION, &prereq_check);
-        set(CURLOPT_PREREQDATA, &sink);
-    }
+    set(CURLOPT_PREREQFUNCTION, &prereq_check);
+    set(CURLOPT_PREREQDATA, &sink);
 #endif
     if (cancelled || sink.on_stream) {
         set(CURLOPT_XFERINFOFUNCTION, &progress);
@@ -462,7 +471,7 @@ HttpResponse perform(CURL* curl, const Endpoint& target, const std::function<boo
         throw std::runtime_error(std::string(limits.response_name) + " exceeds " +
                                  std::to_string((limits.max_bytes + 1023) / 1024) + " KiB");
     }
-    if (result != CURLE_OK) throw HttpConnectionError(failure(curl, result, limits));
+    if (result != CURLE_OK) throw HttpConnectionError(failure(curl, result, limits, sink.connected));
     if (!sink.received) sink.read_headers();
     return response;
 }

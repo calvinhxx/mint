@@ -14,7 +14,7 @@ BASE = set("""
     build_options compatibility_boundaries quality_rules embedded_backend embedded_core embedded_runtime
     session summary undo_progress tool_registry agent backend plan scheduler parallel_cancel parallel_subagent task_board task_cancellation
     budget_unit context_policy provider runtime backend_routing event_bus execution_trace runtime_events
-    parallel_events event_stream paths workspace skills workspace_tools edit checkpoint checkpoint_diff hunk_merge project_instructions
+    parallel_events event_stream paths keychain desktop workspace skills workspace_tools edit checkpoint checkpoint_diff hunk_merge project_instructions
 """.split())
 CLI = set("""
     serve_cli prompt_urls web_input web_search search_results

@@ -30,6 +30,8 @@ class CoverageTest(unittest.TestCase):
             ("linux", "no-shell", "editor"),
             ("linux", "core", "embedded_runtime"),
             ("linux", "core", "build_options"),
+            ("win32", "core", "keychain"),
+            ("win32", "no-shell", "desktop"),
         ):
             with self.subTest(platform=platform, profile=profile, required=required):
                 self.assertFalse(list(errors(report(profile, platform), profile, platform)))

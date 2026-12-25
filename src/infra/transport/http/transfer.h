@@ -14,6 +14,7 @@ using Url = std::unique_ptr<CURLU, decltype(&curl_url_cleanup)>;
 struct Endpoint {
     Url url;
     bool local;
+    std::string proxy{};
 };
 
 enum class Method { Head, Get, Post };

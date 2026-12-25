@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdio>
 #include <source_location>
 #include <stdexcept>
 #include <string>
@@ -11,9 +12,13 @@ namespace mint::test {
 // 断言失败不能被期待运行时错误的测试误判为成功。
 inline void check(bool condition, std::string_view message = "Check failed",
                   std::source_location where = std::source_location::current()) {
-    if (!condition)
-        throw std::logic_error(std::string(where.file_name()) + ":" + std::to_string(where.line()) +
-                               " in " + where.function_name() + " - " + std::string(message));
+    if (!condition) {
+        const auto text = std::string(where.file_name()) + ":" + std::to_string(where.line()) +
+                          " in " + where.function_name() + " - " + std::string(message);
+        std::fprintf(stderr, "%s\n", text.c_str());
+        std::fflush(stderr);
+        throw std::logic_error(text);
+    }
 }
 
 inline std::string expect_error(auto&& operation, std::source_location where = std::source_location::current()) {
