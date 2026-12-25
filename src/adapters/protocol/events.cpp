@@ -4,6 +4,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -33,6 +34,14 @@ std::string encode(const Json& value) {
     }
     safe.append(bytes, start);
     return safe;
+}
+
+std::string encode_rpc_result(std::string_view id, Json payload) {
+    Json out;
+    out["jsonrpc"] = "2.0";
+    out["id"] = id.empty() ? Json(nullptr) : Json(id);
+    out["result"] = std::move(payload);
+    return encode(out);
 }
 
 Json record(std::string_view type, std::string_view request_id) {
@@ -103,6 +112,197 @@ std::string format_hook_payload(std::string_view event, std::string_view model,
         if (!args.is_object()) throw std::invalid_argument("Expected a JSON object for hook arguments.");
         out["arguments"] = std::move(args);
     }
+    return encode(out);
+}
+
+namespace {
+
+constexpr std::size_t max_hook_json_bytes = 16384;
+constexpr std::size_t max_hook_reason_bytes = 512;
+constexpr std::size_t max_hook_system_message_bytes = 1024;
+constexpr int max_hook_json_depth = 8;
+
+// Trim leading and trailing ASCII whitespace.
+// 去除首尾 ASCII 空白字符。
+std::string_view trim_ascii_ws(std::string_view text) noexcept {
+    while (!text.empty() && (text.front() == ' ' || text.front() == '\t' ||
+                             text.front() == '\r' || text.front() == '\n')) {
+        text.remove_prefix(1);
+    }
+    while (!text.empty() && (text.back() == ' ' || text.back() == '\t' ||
+                             text.back() == '\r' || text.back() == '\n')) {
+        text.remove_suffix(1);
+    }
+    return text;
+}
+
+// Validate a UTF-8 code point starting at text.front() without depending on core/text.h.
+// 在不依赖 core/text.h 的前提下校验 text 首字节起的 UTF-8 码点长度。
+std::size_t utf8_unit_size(std::string_view text) noexcept {
+    const auto first = static_cast<unsigned char>(text.front());
+    if (first < 0x80) return 1;
+    if (first < 0xc2 || first > 0xf4) return 0;
+    const std::size_t size = first < 0xe0 ? 2 : first < 0xf0 ? 3 : 4;
+    if (text.size() < size) return 0;
+    const auto second = static_cast<unsigned char>(text[1]);
+    if ((first == 0xe0 && second < 0xa0) || (first == 0xed && second > 0x9f) ||
+        (first == 0xf0 && second < 0x90) || (first == 0xf4 && second > 0x8f)) {
+        return 0;
+    }
+    for (std::size_t i = 1; i < size; ++i) {
+        if ((static_cast<unsigned char>(text[i]) & 0xc0u) != 0x80u) return 0;
+    }
+    return size;
+}
+
+// Reject C1 controls, line separators, and bidi override code points.
+// 拒绝 C1 控制符、行分隔符及双向文本方向覆盖字符。
+bool is_unsafe_unicode_control(std::string_view unit) noexcept {
+    if (unit.size() == 2) {
+        const auto a = static_cast<unsigned char>(unit[0]);
+        const auto b = static_cast<unsigned char>(unit[1]);
+        return (a == 0xc2 && b >= 0x80 && b <= 0x9f) || (a == 0xd8 && b == 0x9c);
+    }
+    if (unit.size() == 3) {
+        const auto a = static_cast<unsigned char>(unit[0]);
+        const auto b = static_cast<unsigned char>(unit[1]);
+        const auto c = static_cast<unsigned char>(unit[2]);
+        if (a != 0xe2) return false;
+        if (b == 0x80 && (c == 0x8e || c == 0x8f || (c >= 0xa8 && c <= 0xae))) return true;
+        return b == 0x81 && c >= 0xa6 && c <= 0xa9;
+    }
+    return false;
+}
+
+// Sanitize hook text for display and truncate cleanly on a UTF-8 code point boundary.
+// 清洗钩子文本中的控制字符，并在 UTF-8 码点边界安全截断。
+std::string sanitize_hook_text(std::string_view input, std::size_t max_bytes, bool keep_newlines) {
+    input = trim_ascii_ws(input);
+    std::string out;
+    out.reserve(std::min(input.size(), max_bytes));
+    while (!input.empty()) {
+        const auto first = static_cast<unsigned char>(input.front());
+        if (first < 0x80) {
+            if (first == '\r') {
+                // Collapse CRLF into a single LF or space.
+                // 将 CRLF 折叠为单个换行符或空格。
+                if (input.size() > 1 && input[1] == '\n') {
+                    input.remove_prefix(1);
+                    continue;
+                }
+                if (out.size() + 1 > max_bytes) break;
+                out.push_back(keep_newlines ? '\n' : ' ');
+            } else if (first == '\n') {
+                if (out.size() + 1 > max_bytes) break;
+                out.push_back(keep_newlines ? '\n' : ' ');
+            } else if (first == '\t') {
+                if (out.size() + 1 > max_bytes) break;
+                out.push_back(keep_newlines ? '\t' : ' ');
+            } else if (first < 0x20 || first == 0x7f) {
+                if (out.size() + 1 > max_bytes) break;
+                out.push_back('?');
+            } else {
+                if (out.size() + 1 > max_bytes) break;
+                out.push_back(static_cast<char>(first));
+            }
+            input.remove_prefix(1);
+            continue;
+        }
+        const auto size = utf8_unit_size(input);
+        if (!size) {
+            if (out.size() + 1 > max_bytes) break;
+            out.push_back('?');
+            input.remove_prefix(1);
+            continue;
+        }
+        const auto unit = input.substr(0, size);
+        if (is_unsafe_unicode_control(unit)) {
+            if (out.size() + 1 > max_bytes) break;
+            out.push_back('?');
+        } else {
+            if (out.size() + size > max_bytes) break;
+            out.append(unit);
+        }
+        input.remove_prefix(size);
+    }
+    return out;
+}
+
+} // namespace（匿名命名空间）
+
+HookDecision parse_hook_output(std::string_view output, int exit_code, bool timed_out, int signal) {
+    if (timed_out) return {true, "hook timed out.", {}};
+    if (signal) return {true, "hook terminated by signal " + std::to_string(signal) + ".", {}};
+
+    const auto trimmed = trim_ascii_ws(output);
+    if (!trimmed.empty() && trimmed.front() == '{' && trimmed.size() <= max_hook_json_bytes) {
+        // Bound JSON nesting depth before building the DOM.
+        // 在构建 DOM 之前限制 JSON 嵌套深度。
+        bool too_deep = false;
+        const auto bounded = [&](int depth, Json::parse_event_t, Json&) {
+            if (depth > max_hook_json_depth) {
+                too_deep = true;
+                return false;
+            }
+            return true;
+        };
+        const auto parsed = Json::parse(trimmed.begin(), trimmed.end(), bounded, false);
+        if (!too_deep && !parsed.is_discarded() && parsed.is_object()) {
+            std::string reason;
+            if (const auto it = parsed.find("reason"); it != parsed.end() && it->is_string()) {
+                reason = sanitize_hook_text(it->get_ref<const std::string&>(), max_hook_reason_bytes, false);
+            }
+            std::string system_message;
+            if (const auto it = parsed.find("system_message"); it != parsed.end() && it->is_string()) {
+                system_message = sanitize_hook_text(it->get_ref<const std::string&>(),
+                                                    max_hook_system_message_bytes, true);
+            }
+            if (const auto it = parsed.find("decision"); it != parsed.end() && it->is_string()) {
+                const auto& decision = it->get_ref<const std::string&>();
+                if (decision == "block") {
+                    // Explicit "block" blocks even when the hook exits with status 0.
+                    // 显式返回 "block" 时，即使退出码为 0 也阻止继续执行。
+                    return {true, reason.empty() ? "blocked by hook" : std::move(reason), std::move(system_message)};
+                }
+                if (decision == "allow") {
+                    // Explicit "allow" overrides the exit code and allows execution to continue.
+                    // 显式返回 "allow" 时覆盖退出码并允许继续执行。
+                    return {false, {}, std::move(system_message)};
+                }
+            }
+            if (exit_code != 0) {
+                return {true,
+                        reason.empty() ? ("hook exited with code " + std::to_string(exit_code)) : std::move(reason),
+                        std::move(system_message)};
+            }
+            return {false, std::move(reason), std::move(system_message)};
+        }
+    }
+
+    // Legacy non-JSON fallback preserves plain-text hook warnings and error messages.
+    // 非 JSON 兼容回退，保留纯文本钩子警告与错误消息。
+    auto sanitized = sanitize_hook_text(trimmed, max_hook_reason_bytes, false);
+    if (exit_code == 0) return {false, std::move(sanitized), {}};
+    return {true,
+            sanitized.empty() ? ("hook exited with code " + std::to_string(exit_code)) : std::move(sanitized),
+            {}};
+}
+
+std::string format_jsonrpc_result(std::string_view id, std::string_view inner_json) {
+    // Wrap an existing JSON payload in a JSON-RPC 2.0 result envelope.
+    // 将既有 JSON 载荷封装进 JSON-RPC 2.0 result 信封。
+    auto parsed = Json::parse(inner_json.begin(), inner_json.end(), nullptr, false);
+    if (parsed.is_discarded()) parsed = Json::object();
+    return encode_rpc_result(id, std::move(parsed));
+}
+
+std::string format_jsonrpc_error(std::string_view id, int code, std::string_view message) {
+    // Emit a JSON-RPC 2.0 error envelope with DEL escaping for single-line safety.
+    // 输出 JSON-RPC 2.0 error 信封，并对 DEL 做转义以保证单行安全。
+    Json out;
+    out["jsonrpc"] = "2.0";
+    out["id"] = id.empty() ? Json(nullptr) : Json(id);
+    out["error"] = {{"code", code}, {"message", message}};
     return encode(out);
 }
 
@@ -204,9 +404,35 @@ std::string format_json_thinking_delta(std::string_view text, std::string_view r
     return encode(out);
 }
 
+namespace {
+Json worker_status(const WorkerStatus& worker) {
+    return {{"id", worker.id}, {"status", worker.status}, {"depends_on", worker.depends_on},
+            {"attempts", worker.attempts}, {"requests", worker.requests}, {"calls", worker.calls}};
+}
+} // namespace（匿名命名空间）
+
+std::string format_task_status(std::string_view session, std::uint64_t revision, const PausedTask* task) {
+    auto out = record("task_status", {});
+    out["session"] = session;
+    out["revision"] = revision;
+    out["task_paused"] = task != nullptr;
+    out["durable"] = task && task->durable;
+    out["workers"] = Json::array();
+    if (task) {
+        out["plan_only"] = task->plan_only;
+        out["actions"] = task->actions.size();
+        out["succeeded"] = task->succeeded;
+        out["failed"] = task->failed;
+        out["plan_steps"] = task->plan.steps().size();
+        for (const auto& worker : task->workers)
+            out["workers"].push_back(worker_status(WorkerStatus(worker)));
+    }
+    return encode(out);
+}
+
 std::string format_json_result(const TurnResult& result, const std::optional<TurnUsage>& last_usage,
                                const RunUsage& run_usage, std::string_view model,
-                               std::string_view request_id) {
+                               std::string_view request_id, bool jsonrpc) {
     auto out = record("result", request_id);
     out["status"] = turn_status_text(result.status);
     out["answered"] = result.answered();
@@ -215,13 +441,27 @@ std::string format_json_result(const TurnResult& result, const std::optional<Tur
     out["model"] = model;
     out["connection_failed"] = result.connection_failed;
     if (result.task_paused) out["task_paused"] = true;
+    if (const auto& merge = result.worker_merge)
+        out["worker_merge"] = {{"accepted", merge->accepted}, {"files", merge->files},
+                               {"verified", merge->verified}};
+    if (result.durable) {
+        out["durable"] = true;
+        out["workers"] = Json::array();
+        for (const auto& worker : result.workers) out["workers"].push_back(worker_status(worker));
+    }
+    if (result.publication_uncertain) out["publication_uncertain"] = true;
+    if (result.save_failed) out["save_failed"] = true;
+    if (result.requires_resume) out["requires_resume"] = true;
+    if (!result.session.empty()) out["session"] = result.session;
+    if (result.saved_revision) out["saved_revision"] = *result.saved_revision;
+    if (result.checkpoint_id) out["checkpoint_id"] = result.checkpoint_id;
     out["budget"] = budget_json(last_usage ? last_usage->budget.snapshot() : BudgetSnapshot{});
     const auto remaining = run_usage.remaining_nano_usd();
     out["run"] = {{"budget", budget_json(run_usage.budget)},
                   {"limit_nano_usd", run_usage.limit_nano_usd ? Json(*run_usage.limit_nano_usd) : Json(nullptr)},
                   {"remaining_nano_usd", remaining ? Json(*remaining) : Json(nullptr)}};
     out["external"] = external_json(result.external);
-    return encode(out);
+    return jsonrpc ? encode_rpc_result(request_id, std::move(out)) : encode(out);
 }
 
 std::string format_json_error(std::string_view message, std::string_view request_id) {
@@ -234,7 +474,7 @@ namespace {
 void describe_server(Json& out, const PermissionSnapshot& rights) {
     out["supported_versions"] = Json::array({protocol::schema_version});
     out["capabilities"] = {{"methods", Json::array({"initialize", "ask", "status", "cancel", "approve",
-                                                   "rewind", "reset", "shutdown"})},
+                                                   "rewind", "reset", "agents/list", "shutdown"})},
                            {"live_status", true}, {"stream", true}, {"approval_rpc", true},
                            {"max_pending", protocol::max_pending}, {"max_line_bytes", protocol::max_line_bytes},
                            {"max_attachments", 4}};

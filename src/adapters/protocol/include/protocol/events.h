@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/agent_profile.h"
 #include "core/tool.h"
 #include "runtime/result.h"
 
@@ -14,13 +15,17 @@ std::string format_tool_arguments_json(const ToolArguments& args, std::size_t ma
 std::string format_hook_payload(std::string_view event, std::string_view model,
                                 std::string_view session, std::string_view detail,
                                 std::string_view arguments_json = {});
+HookDecision parse_hook_output(std::string_view output, int exit_code, bool timed_out, int signal);
+std::string format_jsonrpc_result(std::string_view id, std::string_view inner_json);
+std::string format_jsonrpc_error(std::string_view id, int code, std::string_view message);
 std::string format_json_event(const RuntimeEvent& event, std::string_view request_id = {});
 std::string format_json_delta(std::string_view text, std::string_view request_id = {});
 std::string format_json_thinking_delta(std::string_view text, std::string_view request_id = {});
 std::string format_json_result(const TurnResult& result, const std::optional<TurnUsage>& last_usage,
                                const RunUsage& run_usage, std::string_view model,
-                               std::string_view request_id = {});
+                               std::string_view request_id = {}, bool jsonrpc = false);
 std::string format_json_error(std::string_view message, std::string_view request_id = {});
+std::string format_task_status(std::string_view session, std::uint64_t revision, const PausedTask* task);
 // No paths, command text, credentials or server addresses enter the handshake.
 // 握手消息不包含路径、命令文本、凭据或服务地址。
 struct PermissionSnapshot {

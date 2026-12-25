@@ -3,8 +3,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace mint::protocol {
@@ -13,9 +15,17 @@ inline constexpr std::size_t max_line_bytes = 256 * 1024;
 inline constexpr std::size_t max_pending = 16;
 inline constexpr std::uint64_t schema_version = 1;
 
+struct RpcRequestError : std::runtime_error {
+    RpcRequestError(std::string request_id, int error_code, const std::string& message)
+        : std::runtime_error(message), id(std::move(request_id)), code(error_code) {}
+    std::string id;
+    int code;
+};
+
 struct Request {
     std::string id;
     std::string method;
+    bool jsonrpc = false;
     std::optional<std::string> prompt;
     bool stream = false;
     bool expand_mentions = true;
