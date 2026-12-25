@@ -270,6 +270,21 @@ void summary_failure_before_reservation() {
           "Summary setup failure mislabeled as a budget rejection");
 }
 
+void profile_summary_limit() {
+    AgentRuntime runtime({}, models({}, small_window));
+    check(runtime.ask("first").answered());
+    std::size_t announced = 0;
+    const auto subscription = runtime.subscribe([&](const RuntimeEvent& event) {
+        if (const auto* start = std::get_if<TurnStarted>(&event.data)) announced = start->max_steps;
+    });
+    TurnOptions options{.semantic_summary = true};
+    options.active_agent.emplace().max_steps = 1;
+    check(runtime.ask("second", options).answered());
+    check(announced == 1 && runtime.last_usage()->step_limit == 1);
+    check(runtime.last_usage()->summary_status == SummaryStatus::SkippedLimit &&
+          runtime.last_usage()->budget.snapshot().requests == 1 && !runtime.run_usage().summaries.requests);
+}
+
 void semantic_charges() {
     auto provider = std::make_unique<LocalProvider>("main", "local", "local", Price{1, 0, 2}, small_window);
     auto& backend = *provider;
@@ -442,6 +457,7 @@ void named_turns() {
     auto result = runtime.ask("next");
     check(result.status == TurnStatus::SaveFailed && result.answer == "done" && !result.error.empty(),
           "Save conflict hid a completed answer");
+    check(result.session == "review" && result.save_failed && !result.saved_revision);
     check(runtime.state().name.empty() && runtime.state().revision == 0, "Autosave still active");
     check(store.saved.session.history().size() == 2, "Conflict overwrote saved history");
     check_usage(runtime, 1);
@@ -493,11 +509,46 @@ void rewind_turns() {
     check(store.saved.revision == rev_before + 1 && store.saved.session.history().size() == 2 &&
           store.saved.session.history()[0].content == "one", "Rewind did not persist");
 }
+
+void tool_started_access() {
+    struct ScriptedProvider final : Provider {
+        ScriptedProvider() : Provider({"test", "local", {}, {}, {}}) {}
+        std::string_view protocol() const override { return "local"; }
+        void preflight() const override {}
+        ContextReport take_context() override { return {}; }
+        ModelReply infer(const Turn& turn, TurnBudget& budget, std::size_t) override {
+            budget.reserve(100);
+            budget.settle({100, 0, 10}, true);
+            if (turn.steps.empty()) {
+                return {"", {{"r", "inspect", {}}, {"w", "modify", {}}, {"x", "run_cmd", {}}, {"u", "ghost", {}}}, {}};
+            }
+            return {"done", {}, {}};
+        }
+    };
+    ToolRegistry tools;
+    tools.add({"inspect", "Read", {}}, [](const auto&) { return "ok"; });
+    tools.add_write({"modify", "Write", {}}, [](const auto&, const auto&) { return "ok"; });
+    tools.add_command({"run_cmd", "Exec", {}}, [](const auto&, const auto&) { return "ok"; });
+    AgentRuntime runtime(std::move(tools),
+                         ModelRouter(std::make_unique<ScriptedProvider>(), nullptr, {}, 8192));
+    std::vector<std::pair<std::string, ToolAccess>> seen;
+    const auto sub = runtime.subscribe([&](const RuntimeEvent& event) {
+        if (const auto* started = std::get_if<ToolStarted>(&event.data))
+            seen.emplace_back(started->name, started->access);
+    });
+    check(runtime.ask("run tools").answered(), "Tool access turn failed");
+    check(seen.size() == 4, "Expected four ToolStarted events");
+    check(seen[0] == std::pair<std::string, ToolAccess>{"inspect", ToolAccess::ReadOnly});
+    check(seen[1] == std::pair<std::string, ToolAccess>{"modify", ToolAccess::Write});
+    check(seen[2] == std::pair<std::string, ToolAccess>{"run_cmd", ToolAccess::Execute});
+    check(seen[3] == std::pair<std::string, ToolAccess>{"unknown", ToolAccess::ReadOnly});
+}
 } // namespace（匿名命名空间）
 
 int main() {
     finish_failure();
     summary_failure_before_reservation();
+    profile_summary_limit();
     anonymous_turns();
     run_budget();
     switch_models();
@@ -508,4 +559,5 @@ int main() {
     named_turns();
     rewind_turns();
     recover_guided_turn();
+    tool_started_access();
 }

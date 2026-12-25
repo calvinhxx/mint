@@ -68,6 +68,7 @@ public:
     const RunUsage& run_usage() const { return run_usage_; }
     const ModelRouter& models() const { return models_; }
     std::size_t max_steps() const { return agent_.config().max_steps; }
+    bool worker_edits() const { return bool(agent_.config().worker_edits); }
 
 private:
     class Monitor;

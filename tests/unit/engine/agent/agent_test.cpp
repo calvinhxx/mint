@@ -2,6 +2,7 @@
 #include "core/cancellation.h"
 #include "support/check.h"
 
+#include <algorithm>
 #include <source_location>
 #include <stdexcept>
 #include <string_view>
@@ -649,5 +650,296 @@ int main() {
         check(agent.ask(session, "read three", opts, events) == "done");
         check(parallel_workers == 2);
         check(hooked_ids == std::vector<std::string>{"r1", "r2", "r3"});
+    }
+
+    // Verify tool traces exclude update_plan and load_skill and align with history_traces.
+    // 验证工具轨迹排除 update_plan 和 load_skill，并与 history_traces 对齐。
+    {
+        ToolRegistry tools;
+        tools.add({"read_file", "Read", {{"path", ParameterType::String, "Path"}}},
+                  [](const auto&) { return "first line\nsecond line"; });
+        Session session;
+        Agent agent(std::move(tools), [](const Turn& turn) -> ModelReply {
+            const auto& q = turn.messages.back().content;
+            if (q == "first") {
+                if (turn.steps.empty()) {
+                    const ToolBox<ToolArray> steps(ToolArray{{ToolBox<ToolObject>(
+                        ToolObject{{{"step", "Read"}, {"status", "in_progress"}}})}});
+                    return {"", {{"p1", "update_plan", {{"steps", steps}}},
+                                 {"s1", "load_skill", {{"name", "demo"}}},
+                                 {"r1", "read_file", {{"path", "src/main.cpp"}}}}, {}};
+                }
+                return {"read done", {}, {}};
+            }
+            check(turn.history_traces.size() == 1 && turn.history_traces[0].size() == 1);
+            const auto& t = turn.history_traces[0][0];
+            check(t.name == "read_file" && t.target == "src/main.cpp" &&
+                  !t.failed && t.summary.empty());
+            return {"follow up done", {}, {}};
+        }, {}, {.planning = true});
+        TurnOptions opts{.skill_catalog = "Available skills:\n- demo: Demo skill\n",
+                         .load_skill = [](std::string_view name) { return "Skill body for " + std::string(name); }};
+        check(agent.ask(session, "first", opts) == "read done");
+        check(session.tool_traces(0).size() == 1);
+        check(agent.ask(session, "second") == "follow up done");
+    }
+
+    // Verify load_skill enforces the per-turn cap of 4 distinct skills and exposes skill_catalog.
+    // 验证 load_skill 限制单轮最多加载 4 个不同技能并注入 skill_catalog。
+    {
+        Session session;
+        Agent agent({}, [](const Turn& turn) -> ModelReply {
+            check(turn.instructions.find("skill-catalog-marker") != std::string::npos);
+            if (turn.steps.empty()) {
+                return {"", {{"k1", "load_skill", {{"name", "s1"}}},
+                             {"k2", "load_skill", {{"name", "s2"}}},
+                             {"k3", "load_skill", {{"name", "s3"}}},
+                             {"k4", "load_skill", {{"name", "s4"}}},
+                             {"k5", "load_skill", {{"name", "s5"}}}}, {}};
+            }
+            const auto& results = turn.steps.back().results;
+            check(results.size() == 5 && !results[3].failed && results[4].failed);
+            check(results[4].output.find("At most 4 skills") != std::string::npos);
+            return {"loaded", {}, {}};
+        });
+        TurnOptions opts{.skill_catalog = "skill-catalog-marker",
+                         .load_skill = [](std::string_view name) { return std::string(name); }};
+        check(agent.ask(session, "skills", opts) == "loaded");
+    }
+
+    // Verify ContextLengthExceeded compacts history and retries once, then propagates on repeat failure.
+    // 验证 ContextLengthExceeded 触发一次历史压缩并重试，再次失败时继续向上抛出。
+    {
+        Session session;
+        session.remember("q1", "a1");
+        session.remember("q2", "a2");
+        session.remember("q3", "a3");
+        int calls = 0;
+        std::string progress;
+        Agent agent({}, [&](const Turn& turn) -> ModelReply {
+            ++calls;
+            if (calls == 1) {
+                check(turn.messages.size() == 7);
+                throw ContextLengthExceeded("too long");
+            }
+            check(turn.messages.size() == 3 && turn.summary.exchanges() == 2);
+            return {"recovered", {}, {}};
+        }, {.progress = [&](const std::string& msg) { progress = msg; }});
+        check(agent.ask(session, "q4") == "recovered" && calls == 2);
+        check(progress.find("compacting history") != std::string::npos);
+
+        session.remember("q5", "a5");
+        int repeat_calls = 0;
+        Agent failing({}, [&](const Turn&) -> ModelReply {
+            ++repeat_calls;
+            throw ContextLengthExceeded("still too long");
+        });
+        test::expect_error([&] { static_cast<void>(failing.ask(session, "q6")); });
+        check(repeat_calls == 2);
+    }
+
+    // An exhausted profile cannot trigger compaction or consume a second request.
+    // 配置额度耗尽时不能触发压缩或再发一次请求。
+    {
+        Session session;
+        session.remember("q1", "a1");
+        session.remember("q2", "a2");
+        int attempts = 0;
+        Agent agent({}, [&](const Turn& turn) -> ModelReply {
+            check(turn.answer_only && turn.messages.size() == 5);
+            ++attempts;
+            throw ContextLengthExceeded("last slot");
+        });
+        TurnOptions options;
+        options.active_agent.emplace().max_steps = 1;
+        check(test::expect_error([&] { agent.ask(session, "q3", options); }) == "last slot");
+        check(attempts == 1 && session.history().size() == 4 && !session.summary().exchanges());
+    }
+
+    // Delegation must leave a final answer inside the parent's narrower profile budget.
+    // 委派必须在主代理配置收紧后的预算内保留最终作答额度。
+    {
+        Session session;
+        int requests = 0;
+        Agent agent({}, [&](const Turn& turn) -> ModelReply {
+            ++requests;
+            check(!turn.subagent);
+            if (requests == 1) return {"", {{"job", "delegate_task", {{"task", "inspect"}}}}, {}};
+            check(turn.steps.back().results.front().failed);
+            return {"finished", {}, {}};
+        }, {}, {.max_steps = 10, .delegation = true});
+        TurnOptions options;
+        options.active_agent.emplace().max_steps = 3;
+        check(agent.ask(session, "limited", options) == "finished" && requests == 2);
+    }
+
+    // Verify directory rules discovered after step 0 go into dynamic_instructions instead of scoped_instructions.
+    // 验证第 0 步之后动态发现的目录规则写入 dynamic_instructions 而非 scoped_instructions。
+    {
+        ToolRegistry tools;
+        tools.add({.name = "read", .description = "Read",
+                   .parameters = {{"path", ParameterType::String, "Path"}}, .target = ToolPath::Existing},
+                  [](const auto&) { return "ok"; });
+        Session session;
+        Agent agent(std::move(tools), [](const Turn& turn) -> ModelReply {
+            if (turn.steps.empty()) return {"", {{"r0", "read", {{"path", "a.cpp"}}}}, {}};
+            if (turn.steps.size() == 1) {
+                check(turn.dynamic_instructions.empty());
+                return {"", {{"r1", "read", {{"path", "sub/b.cpp"}}}}, {}};
+            }
+            check(turn.scoped_instructions.empty() && turn.dynamic_instructions.size() == 1);
+            check(turn.dynamic_instructions[0].path == "sub/AGENTS.md");
+            return {"done", {}, {}};
+        });
+        TurnOptions opts{.resolve_project = [](std::string_view path, bool) -> ProjectRules {
+            if (path == "sub/b.cpp") return {{"sub/AGENTS.md", "Subdir convention"}};
+            return {};
+        }};
+        check(agent.ask(session, "inspect", opts) == "done");
+    }
+
+    // Verify stop_hook blocks once with FeedbackKind::StopHook and accepts the revised answer.
+    // 验证 stop_hook 首次阻止时回传 FeedbackKind::StopHook，并在修订后放行。
+    {
+        Session session;
+        int checks = 0;
+        std::string progress;
+        Agent agent({}, [](const Turn& turn) -> ModelReply {
+            if (turn.steps.empty()) {
+                check(turn.messages.back().content.starts_with("[Hook note]\nCheck formatting.\n\n"));
+                check(turn.instructions.find("Check formatting.") == std::string::npos);
+                return {"draft", {}, {}};
+            }
+            const auto& step = turn.steps.back();
+            check(step.feedback_kind == FeedbackKind::StopHook);
+            check(step.feedback.find("Include summary.") != std::string::npos);
+            check(step.feedback.find("Extra note.") != std::string::npos);
+            return {"revised", {}, {}};
+        });
+        TurnOptions opts{
+            .stop_hook = [&](std::string_view answer) -> HookDecision {
+                if (++checks == 1) {
+                    check(answer == "draft");
+                    return {.block = true, .reason = "Include summary.", .system_message = "Extra note."};
+                }
+                check(answer == "revised");
+                return {};
+            },
+            .stop_hook_attempts = 1,
+            .hook_system_message = "Check formatting."};
+        AgentEvents events{.progress = [&](const std::string& msg) { progress = msg; }};
+        check(agent.ask(session, "report", opts, events) == "revised" && checks == 2);
+        check(progress == "Stop hook requested revision.");
+        check(session.history().size() == 2 && session.history().front().content == "report" &&
+              session.history().back().content == "revised");
+    }
+
+    // Verify stop_hook exhaustion throws "Blocked by stop hook: ...".
+    // 验证 stop_hook 重试耗尽后抛出 "Blocked by stop hook: ..."。
+    {
+        Session session;
+        int requests = 0;
+        Agent agent({}, [&](const Turn&) -> ModelReply {
+            ++requests;
+            return {"still bad", {}, {}};
+        });
+        TurnOptions opts{
+            .stop_hook = [](std::string_view) -> HookDecision {
+                return {.block = true, .reason = "Tests still missing."};
+            },
+            .stop_hook_attempts = 1};
+        bool threw = false;
+        try {
+            static_cast<void>(agent.ask(session, "ship", opts));
+        } catch (const std::runtime_error& err) {
+            threw = std::string(err.what()).find("Blocked by stop hook: Tests still missing.") != std::string::npos;
+        }
+        check(threw && requests == 2 && session.history().empty());
+    }
+
+    // Verify active_agent narrows tools without escalating write/command permissions.
+    // 验证 active_agent 仅收窄工具集，绝不提升写入或命令权限。
+    {
+        ToolRegistry tools;
+        tools.add({.name = "read_file", .description = "Read", .parameters = {}, .delegatable = true},
+                  [](const auto&) { return "ok"; });
+        tools.add({.name = "grep_files", .description = "Grep", .parameters = {}, .delegatable = true},
+                  [](const auto&) { return "match"; });
+        tools.add_write({"write_file", "Write", {}}, [](const auto&, const auto&) { return "wrote"; });
+        Session session;
+        Agent agent(std::move(tools), [](const Turn& turn) -> ModelReply {
+            check(turn.tools.size() == 1 && turn.tools.front().name == "read_file");
+            check(turn.instructions.find("Focus only on headers.") != std::string::npos);
+            if (turn.steps.empty()) {
+                return {"", {{"bad", "grep_files", {}}, {"good", "read_file", {}}}, {}};
+            }
+            const auto& results = turn.steps.back().results;
+            check(results.size() == 2 && results[0].failed && !results[1].failed);
+            return {"narrowed", {}, {}};
+        });
+        TurnOptions opts{
+            .allow_write_tools = false,
+            .active_agent = AgentProfile{
+                .name = "reader",
+                .source = "project",
+                .instructions = "Focus only on headers.",
+                .tools = {"read_file", "write_file"}}};
+        check(agent.ask(session, "inspect", opts) == "narrowed");
+    }
+
+    // Verify delegate_task exposes agent only when agent_profiles is non-empty, narrows child tools,
+    // rejects unknown profiles, injects child instructions, and enforces profile max_steps.
+    // 验证 delegate_task 仅在 agent_profiles 非空时暴露 agent 参数，并落实工具收窄、未知配置拒绝、指令注入和 max_steps 上限。
+    {
+        ToolRegistry tools;
+        tools.add({.name = "read_file", .description = "Read", .parameters = {}, .delegatable = true},
+                  [](const auto&) { return "data"; });
+        tools.add({.name = "grep_files", .description = "Grep", .parameters = {}, .delegatable = true},
+                  [](const auto&) { return "hit"; });
+        tools.add_write({"write_file", "Write", {}}, [](const auto&, const auto&) { return "wrote"; });
+        Session session;
+        int child_requests = 0;
+        Agent agent(std::move(tools), [&](const Turn& turn) -> ModelReply {
+            if (turn.subagent) {
+                ++child_requests;
+                check(turn.tools.size() == 1 && turn.tools.front().name == "read_file");
+                check(turn.instructions.find("Check contracts only.") != std::string::npos);
+                // With max_steps=1, the child's first request must already be answer_only.
+                // 当 max_steps=1 时，子代理首个请求必须为 answer_only。
+                check(turn.answer_only);
+                return {"child report", {}, {}};
+            }
+            const auto delegate = std::ranges::find(turn.tools, "delegate_task", &ToolSpec::name);
+            check(delegate != turn.tools.end());
+            const bool has_agent_param =
+                std::ranges::find(delegate->parameters, "agent", &Parameter::name) != delegate->parameters.end();
+            if (turn.messages.back().content == "plain") {
+                check(!has_agent_param);
+                check(turn.instructions.find("Available custom agents") == std::string::npos);
+                return {"plain done", {}, {}};
+            }
+            check(has_agent_param);
+            check(turn.instructions.find("Available custom agents") != std::string::npos);
+            check(turn.instructions.find("- reviewer (project): Review code") != std::string::npos);
+            if (turn.steps.empty()) {
+                return {"", {{"d1", "delegate_task", {{"task", "Inspect"}, {"agent", "missing"}}},
+                             {"d2", "delegate_task", {{"task", "Inspect"}, {"agent", "reviewer"}}}}, {}};
+            }
+            const auto& results = turn.steps.back().results;
+            check(results.size() == 2 && results[0].failed &&
+                  results[0].output.find("Unknown agent profile: missing") != std::string::npos);
+            check(!results[1].failed && results[1].output == "child report");
+            return {"profiled done", {}, {}};
+        }, {}, {.max_steps = 12, .max_calls = 12, .delegation = true, .max_subagents = 3});
+
+        check(agent.ask(session, "plain") == "plain done");
+        TurnOptions profiled{.agent_profiles = {{
+            .name = "reviewer",
+            .source = "project",
+            .description = "Review code",
+            .instructions = "Check contracts only.",
+            .tools = {"read_file", "write_file"},
+            .max_steps = 1}}};
+        check(agent.ask(session, "with profile", profiled) == "profiled done" && child_requests == 1);
     }
 }

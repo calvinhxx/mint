@@ -9,6 +9,33 @@
 #include <utility>
 
 namespace mint {
+namespace {
+
+std::string single_line_bounded(std::string_view text, std::size_t max_bytes, bool first_line_only) {
+    auto cleaned = clean_output(text);
+    if (first_line_only) {
+        const auto start = cleaned.find_first_not_of(" \t\r\n");
+        if (start == cleaned.npos) return {};
+        const auto end = cleaned.find('\n', start);
+        cleaned = cleaned.substr(start, end == cleaned.npos ? cleaned.npos : end - start);
+    }
+    for (char& ch : cleaned) {
+        if (ch == '\r' || ch == '\n' || ch == '\t') ch = ' ';
+    }
+    return truncate_utf8(cleaned, max_bytes);
+}
+
+std::string trace_target(const ToolArguments& args) {
+    for (const char* key : {"path", "command"}) {
+        const auto it = args.find(key);
+        if (it == args.end()) continue;
+        if (const auto* text = std::get_if<std::string>(&it->second))
+            return single_line_bounded(*text, 96, true);
+    }
+    return {};
+}
+
+} // namespace（匿名命名空间）
 
 void Agent::Execution::read_inputs(Turn& turn) {
     // Attach sources only to the current user message, outside durable history and instructions.
@@ -59,6 +86,18 @@ void Agent::Execution::record(const ToolCall& call, const ToolResult& result) {
                 if (item.status == "in_progress") failed_steps.insert(item.step);
         }
     }
+    if (!child_id && call.name != plan_tool && call.name != skill_tool &&
+        call.name != delegation_tool().name &&
+        traces.size() < Session::max_traces_per_exchange) {
+        // Persist only non-sensitive metadata (name, target, status) and never raw tool outputs.
+        // 仅持久化非敏感元数据（工具名、目标、状态），不保存原始工具输出内容。
+        traces.push_back({
+            .name = single_line_bounded(call.name, 64, true),
+            .target = trace_target(call.arguments),
+            .failed = result.failed,
+            .summary = {},
+        });
+    }
     if (!child_id && options.post_tool && call.name != plan_tool)
         options.post_tool(call, result);
 }
@@ -93,11 +132,13 @@ void Agent::Execution::dispatch(Turn& turn, ProjectContext& project, ModelReply 
         if (events.tool_started) events.tool_started(step_number, call);
     };
     const auto finish = [&](const ToolCall& call, ToolResult value) {
+        if (counts.edits && call.name == delegation_tool().name && value.failed) counts.rejected = true;
         step.results.push_back(std::move(value));
         const auto& result = step.results.back();
         if (events.tool_finished) events.tool_finished(step_number, call, result);
         if (!result.failed && !result.reused) project.after_read(call);
         record(call, result);
+        if (result.publication_uncertain) throw PublicationUncertain{};
     };
     const ToolCall* const base_calls = pending.data();
     std::map<std::size_t, std::optional<std::string>> pre_tool_results;
@@ -132,11 +173,15 @@ void Agent::Execution::dispatch(Turn& turn, ProjectContext& project, ModelReply 
         std::vector<ToolResult> batch;
         const bool delegate = config.delegation && !plan_only && call.name == delegation_tool().name;
         if (width > 1 && !delegate) {
+            const bool restricted = options.active_agent && !options.active_agent->tools.empty();
             std::size_t allowed = width;
-            if (hooked) {
+            if (hooked || restricted) {
                 allowed = 0;
                 while (allowed < width && available.can_parallel(pending[allowed].name)) {
-                    if (check_pre_tool(pending[allowed])) break;
+                    if (restricted &&
+                        std::ranges::find(turn.tools, pending[allowed].name, &ToolSpec::name) == turn.tools.end())
+                        break;
+                    if (hooked && check_pre_tool(pending[allowed])) break;
                     ++allowed;
                 }
             }
@@ -170,7 +215,7 @@ void Agent::Execution::dispatch(Turn& turn, ProjectContext& project, ModelReply 
                     }
                     slice = pending.first(allowed);
                 }
-                batch = agent.delegate(slice, counts, events, options, start);
+                batch = agent.delegate(slice, counts, events, options, start, workers);
             }
         }
         if (!batch.empty()) {
@@ -181,8 +226,15 @@ void Agent::Execution::dispatch(Turn& turn, ProjectContext& project, ModelReply 
             pending = pending.subspan(batch.size());
             continue;
         }
-        const auto& registry = config.planning && call.name == plan_tool ? local : available;
-        if (batch_reads && call.name == read_files_spec().name)
+        const bool is_local = (config.planning && call.name == plan_tool) ||
+                              (!child_id && options.load_skill && call.name == skill_tool);
+        const bool active_tool_disallowed =
+            options.active_agent && !options.active_agent->tools.empty() && !is_local &&
+            std::ranges::find(turn.tools, call.name, &ToolSpec::name) == turn.tools.end();
+        const auto& registry = is_local ? local : available;
+        if (active_tool_disallowed)
+            finish(call, {call.id, "Tool is not allowed for active agent profile: " + call.name, true});
+        else if (batch_reads && call.name == read_files_spec().name)
             finish(call, {call.id, "Expected paths as an array of 1 to 8 strings.", true});
         else if (auto blocked = project.before_write(call)) finish(call, std::move(*blocked));
         else finish(call, registry.execute(call, &cache, turn.cancelled));
@@ -191,8 +243,8 @@ void Agent::Execution::dispatch(Turn& turn, ProjectContext& project, ModelReply 
     if (!expanded.empty()) group_reads(step, expanded, cache);
     progress.after_batch(turn, step, tracking ? &plan : nullptr);
     if (!step.notice.empty() && events.progress) events.progress(step.notice);
-    if (batch_reads || verify_answer)
-        guide_work(turn, step, config.max_steps - counts.requests, config.max_calls - counts.calls,
+    if ((batch_reads || verify_answer) && !counts.edits)
+        guide_work(turn, step, counts.remaining_steps(), config.max_calls - counts.calls,
                    options.request_estimate ? options.request_estimate() : std::nullopt, verify_answer);
     turn.steps.push_back(std::move(step));
 }

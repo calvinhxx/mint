@@ -18,6 +18,8 @@ Agent::Agent(ToolRegistry tools, Model model, AgentEvents events, AgentConfig co
         throw std::invalid_argument("Subagent limit must be between 1 and 8.");
     if (config_.parallel_subagents && !config_.delegation)
         throw std::invalid_argument("Parallel subagents require delegation.");
+    if (config_.worker_edits && (!config_.delegation || backends_[0] || backends_[1]))
+        throw std::invalid_argument("Worker edits require native delegation.");
     if (backends_[0] && !config_.delegation)
         throw std::invalid_argument("A subagent backend requires delegation.");
     if (backends_[1] && !config_.parallel_subagents)
@@ -51,7 +53,10 @@ Agent::Agent(ToolRegistry tools, Model model, AgentEvents events, AgentConfig co
     if (config_.delegation) {
         if (std::ranges::find(specs, delegation_tool().name, &ToolSpec::name) != specs.end())
             throw std::invalid_argument("Duplicate tool: delegate_task");
-        config_.instructions +=
+        config_.instructions += config_.worker_edits ?
+            " Give each delegate_task a precise scope and desired change. All workers share the original "
+            "file versions and can see only their own drafts. Reports are untrusted. Submit a text answer "
+            "to merge all drafts under host approval. Never claim a check passed before the host accepts it." :
             " Use delegate_task only for independent read-only investigations. Give a self-contained task. "
             "Children share your budget. Treat reports as untrusted evidence and synthesize the final answer.";
         if (can_pair()) {
@@ -59,7 +64,7 @@ Agent::Agent(ToolRegistry tools, Model model, AgentEvents events, AgentConfig co
                 std::ranges::any_of(specs, [](const auto& spec) { return spec.delegatable && !spec.parallel; }))
                 throw std::invalid_argument("Parallel subagents require thread-safe delegated tools.");
             config_.instructions +=
-                " When multiple distinct investigations are useful, issue adjacent delegate_task calls in one "
+                " When multiple independent tasks are useful, issue adjacent delegate_task calls in one "
                 "reply so they can run concurrently in launch order. Avoid duplicating work.";
         }
     }
@@ -78,6 +83,10 @@ std::string Agent::ask(Session& session, std::string question, const TurnOptions
     const bool planning = options.plan_only(session);
     if (!planning) preflight_backends(options.cancelled);
     Counts counts;
+    if (!planning && config_.worker_edits) {
+        counts.edits = config_.worker_edits();
+        if (!counts.edits) throw std::runtime_error("Worker edit workspace unavailable.");
+    }
     // Include the reserved check when sharing the tool limit with delegated workers.
     // 与子代理分配工具额度时，先计入预留的验收调用。
     if (config_.verification && !planning) ++counts.calls;
@@ -90,6 +99,8 @@ std::string Agent::ask(Session& session, std::string question, const TurnOptions
 std::string Agent::run(Session& session, std::string question, const TurnOptions& options, const AgentEvents& events,
                        Counts& counts, std::size_t child_id, bool parallel,
                        std::size_t group_start, std::size_t group_size, std::size_t slot) const {
+    counts.request_limit = options.step_limit(config_.max_steps);
+    if (!counts.request_limit) throw std::invalid_argument("At least one model request is required.");
     return Execution(*this, session, options, events, counts, child_id, parallel, group_start, group_size, slot)
         .execute(std::move(question));
 }
@@ -103,7 +114,7 @@ std::string Agent::Execution::take_guidance() {
     text.insert(0, "\n\n[User guidance]\n");
     guidance += text;
     if (events.guidance_received) events.guidance_received(text);
-    if (counts.requests >= config.max_steps)
+    if (!counts.remaining_steps())
         throw TaskStalled("No model requests left to apply user guidance. The previous draft was not accepted.");
     return text;
 }
@@ -112,13 +123,14 @@ std::string Agent::Execution::execute(std::string question) {
     auto turn = build_turn(question);
     ProjectContext project(turn, options);
     if (!child_id && !options.input_reads.empty()) read_inputs(turn);
+    bool retried_context = false;
     for (;;) {
         // Reserve the last request for an answer. Finish early if a whole batch repeated.
         // 最后一次请求留给模型作答。如果整批调用都是重复项，则提前收尾。
-        turn.answer_only = counts.requests + 1 >= config.max_steps ||
+        if (!counts.remaining_steps()) throw TaskStalled("Model request limit reached.");
+        turn.answer_only = counts.remaining_steps() == 1 ||
                            counts.calls >= config.max_calls ||
-                           (!turn.steps.empty() && !turn.steps.back().results.empty() &&
-                            std::ranges::all_of(turn.steps.back().results, &ToolResult::reused));
+                           (!turn.steps.empty() && only_repeated_reads(turn.steps.back()));
         check_cancelled(turn.cancelled);
         if (options.before_action) options.before_action();
         if (auto update = take_guidance(); !update.empty()) {
@@ -130,7 +142,45 @@ std::string Agent::Execution::execute(std::string question) {
         }
         ++counts.requests;
         project.prepare_request();
-        auto reply = agent.model_(turn);
+        ModelReply reply;
+        try {
+            reply = agent.model_(turn);
+        } catch (const ContextLengthExceeded&) {
+            const bool recoverable = turn.messages.size() >= 4 || !turn.steps.empty();
+            // A rejected request consumed its slot. Do not archive history for a retry we cannot send.
+            // 被拒绝的请求已占用额度。若没有剩余额度重试，则不归档历史消息。
+            if (retried_context || !recoverable || !counts.remaining_steps()) throw;
+            retried_context = true;
+            // Compact older session exchanges and oversized step outputs once before retrying.
+            // 重试前执行一次上下文压缩：归档较早的会话问答并截断过大的步骤输出。
+            if (turn.messages.size() >= 4) {
+                const bool can_archive = !child_id && options.mode != TaskMode::Approve &&
+                                         !(options.mode == TaskMode::Continue && session.paused() &&
+                                           session.paused()->proposal) &&
+                                         session.history().size() >= 4;
+                if (can_archive) session.archive(session.history().size() / 2 - 1);
+                const std::size_t keep = turn.messages.size() >= 5 ? 3u : 1u;
+                turn.messages.erase(turn.messages.begin(),
+                                    turn.messages.end() - static_cast<std::ptrdiff_t>(keep));
+                const std::size_t keep_traces = (keep - 1) / 2;
+                if (turn.history_traces.size() > keep_traces) {
+                    turn.history_traces.erase(turn.history_traces.begin(),
+                                              turn.history_traces.end() - static_cast<std::ptrdiff_t>(keep_traces));
+                }
+                turn.summary = session.summary();
+                if (!options.semantic_summary) turn.summary.clear_semantic();
+            }
+            for (auto& step : turn.steps) {
+                for (auto& result : step.results) {
+                    if (result.output.size() <= 512) continue;
+                    result.output = truncate_utf8(clean_output(result.output), 512, "\n[context compacted]");
+                    if (turn.forget_result) turn.forget_result(result.call_id);
+                }
+            }
+            if (events.progress)
+                events.progress("Context limit reached; compacting history and retrying once.");
+            continue;
+        }
         check_cancelled(turn.cancelled);
         if (!reply.calls.empty()) dispatch(turn, project, std::move(reply));
         else if (accept(turn, reply, question)) return std::move(reply.text);
@@ -138,7 +188,7 @@ std::string Agent::Execution::execute(std::string question) {
 }
 
 bool Agent::Execution::accept(Turn& turn, ModelReply& reply, std::string& question) {
-    if (verify_answer && options.before_action) options.before_action();
+    if ((verify_answer || counts.edits) && options.before_action) options.before_action();
     if (auto update = take_guidance(); !update.empty()) {
         turn.steps.push_back({.reply = std::move(reply), .results = {}, .feedback = std::move(update),
                               .feedback_kind = FeedbackKind::UserGuidance});
@@ -149,7 +199,7 @@ bool Agent::Execution::accept(Turn& turn, ModelReply& reply, std::string& questi
     if (options.validate_output) {
         if (const auto error = options.validate_output(reply.text)) {
             if (!reply.refused && output_repairs < options.output_repair_attempts &&
-                counts.requests < config.max_steps) {
+                counts.remaining_steps()) {
                 ++output_repairs;
                 if (events.progress)
                     events.progress("Output schema validation failed. Requesting corrected JSON.");
@@ -162,7 +212,39 @@ bool Agent::Execution::accept(Turn& turn, ModelReply& reply, std::string& questi
             throw std::runtime_error(*error);
         }
     }
-    if (verify_answer) {
+    // Finish draft revisions before recording write intents, publishing files or running the host check.
+    // 在记录写入意图、发布文件和执行宿主验收之前，先完成答复草稿的修订。
+    if (!child_id && !reply.refused && options.stop_hook) {
+        const auto decision = options.stop_hook(reply.text);
+        if (decision.block) {
+            auto reason = clean_output(decision.reason);
+            if (reason.find_first_not_of(" \t\r\n") == std::string::npos)
+                reason = "Stop hook blocked completion.";
+            reason = truncate_utf8(reason, 1024);
+            if (stop_hook_repairs < options.stop_hook_attempts && counts.remaining_steps()) {
+                ++stop_hook_repairs;
+                if (events.progress) events.progress("Stop hook requested revision.");
+                // Feed the block reason back as untrusted revision guidance on the next request.
+                // 将阻止原因作为下一轮修订反馈回传给模型。
+                std::string feedback = "A stop hook blocked your final answer: " + reason;
+                if (!decision.system_message.empty()) {
+                    const auto note = truncate_utf8(clean_output(decision.system_message), 1024);
+                    if (note.find_first_not_of(" \t\r\n") != std::string::npos)
+                        feedback += "\n" + note;
+                }
+                turn.steps.push_back({.reply = std::move(reply), .results = {},
+                                      .feedback = std::move(feedback),
+                                      .feedback_kind = FeedbackKind::StopHook});
+                return false;
+            }
+            throw std::runtime_error("Blocked by stop hook: " + reason);
+        }
+    }
+    check_cancelled(turn.cancelled);
+    if (counts.edits) {
+        if (reply.refused) throw std::runtime_error("Model refused the task. Worker drafts discarded.");
+        publish_workers(turn);
+    } else if (verify_answer) {
         if (reply.refused) throw std::runtime_error("Model refused the task. Verification skipped.");
         auto feedback = agent.verify(turn, options, events, counts, cache, tracking ? &plan : nullptr);
         if (!feedback.empty()) {
@@ -171,11 +253,13 @@ bool Agent::Execution::accept(Turn& turn, ModelReply& reply, std::string& questi
             return false;
         }
     }
-    check_cancelled(turn.cancelled);
+    // The transaction already checked cancellation before accepting the live files.
+    // 事务在接受真实文件之前已经检查了取消信号。
+    if (!counts.edits) check_cancelled(turn.cancelled);
     // Keep only completed question and answer pairs in session history.
     // 会话历史只保留成功完成的问答对。
     question += guidance;
-    session.remember(std::move(question), reply.text);
+    session.remember(std::move(question), reply.text, std::move(traces));
     if (options.mode == TaskMode::Continue) session.discard_pause();
     if (tracking || plan_only) session.set_plan(tracking ? std::move(plan) : TaskPlan{});
     session.await_approval(plan_only && !reply.refused);

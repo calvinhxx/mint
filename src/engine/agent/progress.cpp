@@ -14,6 +14,13 @@ bool same_batch(const ModelReply& a, const ModelReply& b) {
 
 } // namespace（匿名命名空间）
 
+bool only_repeated_reads(const Step& step) {
+    // A recovered report can unlock a new dependent investigation in the next batch.
+    // 已恢复的报告可在下一批次解锁新的依赖调查。
+    return !step.results.empty() && std::ranges::all_of(step.results, &ToolResult::reused) &&
+           std::ranges::none_of(step.reply.calls, [](const ToolCall& call) { return call.name == "delegate_task"; });
+}
+
 void guide_work(const Turn& turn, Step& step, std::size_t requests, std::size_t calls,
                 std::optional<std::size_t> estimate, bool verify) {
     const auto& batch = step.reply.calls;
@@ -37,7 +44,7 @@ void guide_work(const Turn& turn, Step& step, std::size_t requests, std::size_t 
     if (room > 3 && calls > 2 && !serial && !plan_only && !(edited && verify)) return;
     if (!step.notice.empty()) step.notice += '\n';
     step.notice += "Mint: ";
-    if (requests == 1 || !calls || std::ranges::all_of(step.results, &ToolResult::reused)) {
+    if (requests == 1 || !calls || only_repeated_reads(step)) {
         step.notice += "Final text answer now. No more tools. State any unfinished work.";
         return;
     }

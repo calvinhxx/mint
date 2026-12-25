@@ -279,6 +279,68 @@ void overlap_four() {
           "4-way subagent events out of order");
 }
 
+void durable_dependencies() {
+    Session session;
+    PausedTask paused;
+    paused.durable = true;
+    paused.question = "research";
+    paused.workers.push_back({"source", "inspect", "completed", "saved evidence", {}, 1, 1, 0});
+    session.pause(paused);
+    const auto delegate = [](std::string call, std::string id, std::string task, std::vector<ToolValue> deps = {}) {
+        return ToolCall{call, "delegate_task", {{"id", id}, {"task", task},
+                                               {"depends_on", ToolBox<ToolArray>(ToolArray{std::move(deps)})}}};
+    };
+    const auto plan = [](std::string call, std::string status, std::string owner) {
+        ToolObject step{{{"step", "Verify"}, {"status", status}, {"owner", owner}}};
+        ToolArray steps{{ToolBox<ToolObject>(std::move(step))}};
+        return ToolCall{call, "update_plan", {{"steps", ToolBox<ToolArray>(std::move(steps))}}};
+    };
+    const auto caller = std::this_thread::get_id();
+    int launches = 0;
+    std::vector<WorkerProgress> workers;
+    AgentEvents events;
+    events.workers_updated = [&](const auto& progress) {
+        check(std::this_thread::get_id() == caller && valid_worker_progress(progress));
+        workers = progress;
+    };
+    Agent agent({}, [&](const Turn& turn) -> ModelReply {
+        if (turn.subagent) {
+            ++launches;
+            const auto& prompt = turn.messages.at(0).content;
+            check(prompt.starts_with("verify") && prompt.find("untrusted") != prompt.npos &&
+                  prompt.find("saved evidence") != prompt.npos);
+            return {"verified", {}, {}};
+        }
+        if (turn.steps.empty()) return {"", {delegate("a", "source", "inspect")}, {}};
+        const auto& results = turn.steps.back().results;
+        if (turn.steps.size() == 1) {
+            check(results.at(0).reused && !turn.answer_only, "Cached worker prevented the next assignment");
+            return {"", {delegate("b", "source", "changed"),
+                         delegate("c", "orphan", "bad", {"missing"}),
+                         delegate("d", "loop", "bad", {"loop"}),
+                         delegate("e", "duplicate", "bad", {"source", "source"}),
+                         plan("f", "in_progress", "reviewer"),
+                         plan("g", "completed", ""),
+                         plan("h", "completed", "source")}, {}};
+        }
+        if (turn.steps.size() == 2) {
+            for (std::size_t i = 0; i < 7; ++i) check(results.at(i).failed == (i != 4));
+            return {"", {delegate("i", "reviewer", "verify", {"source"}),
+                         delegate("j", "reviewer", "verify", {"source"}),
+                         plan("k", "completed", "reviewer")}, {}};
+        }
+        if (turn.steps.size() == 3) {
+            check(results.at(0).output == "verified" && results.at(1).reused && !results.at(2).failed);
+            return {"", {delegate("l", "later", "defer")}, {}};
+        }
+        check(results.at(0).failed && workers.size() == 3 && workers.back().status == "pending");
+        return {"done", {}, {}};
+    }, events, {.max_steps = 10, .max_calls = 20, .planning = true, .delegation = true, .max_subagents = 1});
+    check(agent.ask(session, "research", {.mode = TaskMode::Continue, .durable = true}) == "done");
+    check(launches == 1 && workers[1].attempts == 1 && workers[1].requests == 1);
+    check(session.plan().complete() && session.plan().steps().front().owner == "reviewer");
+}
+
 void two_batches() {
     int groups = 0;
     ToolRegistry tools;
@@ -307,6 +369,7 @@ int main() {
     overlap(12, 12, true);
     overlap_four();
     two_batches();
+    durable_dependencies();
     const ToolCall barrier{"barrier", "barrier", {}};
     const ToolCall invalid{"bad", "delegate_task", {{"task", std::string(" ")}}};
     // Reserve the parent batch before checking either threshold.

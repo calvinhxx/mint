@@ -20,15 +20,15 @@ CLI = set("""
     serve_cli prompt_urls web_input web_search search_results mcp_http_cli
     stdio_command http logging_host provider_usage gemini_usage input_reservation usage_display
     logging log_bridge logging_cli cli_options json_events json_cli output_schema output_schema_cli mcp_client lsp_client skills_cli mentions_cli user_config user_config_cli checkpoint_args input_editor model_picker trace_display tool_json model_capabilities
-    model_pricing models_dev_cache models_dev_pricing model_registry session_store checkpoint_codec help
+    model_pricing models_dev_cache models_dev_pricing model_registry session_store checkpoint_codec turn_journal undo_journal session_sync help
     cli build_info doctor discovery registry sessions budget context long_context semantic_summary project_context scoped_instructions plan_cli task_progress checks parallel_cli
     delegate_cli delegate_budget parallel_delegation provider_cli provider_budget compatible chat_completions
     anthropic_cli anthropic_mixed parallel_mixed gemini_cli tls
 """.split())
-PTY = {"edit_cli", "checkpoint_cli", "checkpoint_resume", "checkpoint_crash", "turn_journal", "undo_journal", "undo_resume",
+PTY = {"edit_cli", "checkpoint_cli", "checkpoint_resume", "checkpoint_crash", "undo_resume",
        "selective_undo", "cross_checkpoint_undo", "hunk_undo", "scoped_edit", "interactive", "editor", "web_permissions",
        "web_search_permissions",
-       "instructions", "summary_controls", "context_compact", "session_lifecycle", "session_sync",
+       "instructions", "summary_controls", "context_compact", "session_lifecycle",
        "model", "picker", "reasoning", "trace", "anthropic_stream", "chat_stream", "gemini_stream", "run_budget"}
 
 

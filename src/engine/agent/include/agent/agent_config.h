@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/tool.h"
+#include "tools/worker_edits.h"
 
 #include <cstddef>
 #include <optional>
@@ -28,6 +29,9 @@ struct AgentConfig {
     // Expose read_files for hosts with the workspace read_file contract.
     // 提供工作区 read_file 接口的宿主可启用 read_files。
     bool batch_reads = false;
+    // A factory keeps private file drafts out of shared agent configuration and subsequent turns.
+    // 每轮由工厂创建私有文件草稿，避免将其带入共享配置或后续轮次。
+    WorkerEditFactory worker_edits{};
 };
 
 } // namespace mint（命名空间结束）

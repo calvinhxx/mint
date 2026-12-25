@@ -19,16 +19,17 @@ void AgentRuntime::Monitor::publish(RuntimeEvent& event) {
     errors_ += bus.publish(event);
 }
 
-void AgentRuntime::Monitor::begin(const AgentConfig& config, std::optional<std::uint64_t> run_balance) {
+void AgentRuntime::Monitor::begin(TurnStarted limits, std::optional<std::uint64_t> run_balance) {
     for (auto& worker : workers_) worker.clear();
     tool_names_.clear();
+    tool_access_.clear();
     ++turn_id_;
     sequence_ = errors_ = started_ = finished_ = 0;
     budget_ = {};
     run_balance_ = run_balance;
     external = {};
     start_ = Clock::now();
-    emit(TurnStarted{config.max_steps, config.max_calls});
+    emit(limits);
 }
 
 void AgentRuntime::Monitor::update_budget(const BudgetSnapshot& budget) {
@@ -48,7 +49,10 @@ ModelReply AgentRuntime::Monitor::operator()(const Turn& turn) {
     // 并发工作线程各自写入独立槽位，不访问订阅者或共享用量。
     const auto step = turn.steps.size() + 1;
     if (!turn.subagent && tool_names_.empty()) {
-        for (const auto& tool : turn.tools) tool_names_.push_back(tool.name);
+        for (const auto& tool : turn.tools) {
+            tool_names_.push_back(tool.name);
+            tool_access_.emplace(tool.name, tool.access);
+        }
     }
     emit(InferenceStarted{step, turn.answer_only}, turn.subagent_id, turn.parallel_subagent);
     const auto started = Clock::now();
@@ -108,7 +112,10 @@ AgentEvents AgentRuntime::Monitor::observe(const AgentEvents& callbacks, const A
         // Only publish a host-declared name. An unknown name may contain arbitrary model output.
         // 仅发布宿主声明的名称，未知工具名可能包含任意模型输出。
         const auto name = std::ranges::find(tool_names_, call.name);
-        emit(ToolStarted{step, ++started_, step && name == tool_names_.end() ? "unknown" : call.name});
+        const bool known = !step || name != tool_names_.end();
+        const auto access_it = known ? tool_access_.find(call.name) : tool_access_.end();
+        const auto access = access_it != tool_access_.end() ? access_it->second : ToolAccess::ReadOnly;
+        emit(ToolStarted{step, ++started_, known ? call.name : "unknown", access});
         if (callbacks.tool_started) callbacks.tool_started(step, call);
     };
     events.tool_finished = [this, &callbacks](std::size_t step, const ToolCall& call, const ToolResult& result) {

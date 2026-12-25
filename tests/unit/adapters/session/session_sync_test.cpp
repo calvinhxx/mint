@@ -6,6 +6,7 @@
 #include "support/environment.h"
 #include "support/temp_dir.h"
 
+#ifndef _WIN32
 #include <fstream>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -33,7 +34,32 @@ int fail_on = 0;
 std::string linked;
 bool temporary_present = false;
 
-void edit_failure(int step) {
+void progress_failure() {
+    test::TempDir dir("progress-sync");
+    const test::EnvVar mint_home("MINT_HOME", dir.path / "state");
+    const SessionStore store(dir.path, "local");
+    auto state = store.open("work", true);
+    PausedTask task;
+    task.question = "Resume investigation";
+    task.durable = true;
+    state.session.pause(task);
+    store.save_progress(state);
+    const auto initial = state.revision;
+    task.workers = {{"review", "Inspect project", "completed", "Reviewed", {}, 1, 1, 1}};
+    state.session.pause(task);
+    // A failed directory sync after rename leaves the new generation visible. Do not continue on it.
+    // 重命名后目录同步失败时，新版本已经可见，但不能直接在此版本上继续执行。
+    fail_on = 1;
+    test::expect_error([&] { store.save_progress(state); });
+    check(!fail_on && state.requires_resume && state.revision == initial + 1);
+    test::expect_error([&] { store.save_progress(state); });
+    auto fresh = store.open("work");
+    check(fresh.revision == state.revision && fresh.session.paused()->workers == task.workers);
+    store.save_progress(fresh);
+    check(!fresh.requires_resume && fresh.revision == initial + 2);
+}
+
+void edit_failure(int step, bool multi = false) {
     test::TempDir dir("edit-sync");
     const test::EnvVar mint_home("MINT_HOME", dir.path / "state");
     const auto path = dir.path / "note";
@@ -46,20 +72,32 @@ void edit_failure(int step) {
     int attempts = 0;
     tools.add_write({"edit", "Edit", {}}, [&](const auto&, const auto& cancelled) {
         ++attempts;
-        return workspace.apply({"note", "old", "new"}, [](std::string_view) { return true; }, cancelled);
+        const auto yes = [](std::string_view) { return true; };
+        if (multi) return workspace.apply_edits({"note", {{"old", "new"}}}, yes, cancelled);
+        return workspace.apply({"note", "old", "new"}, yes, cancelled);
     });
     AgentRuntime runtime(std::move(tools), ModelRouter(std::make_unique<Offline>(), nullptr, {}, 8192), {},
                          std::move(store), {}, {}, history);
     runtime.open("work", true);
-    // Fail the index sync after staging the edit or recording its receipt.
-    // 在写入编辑意图或完成回执后，模拟索引目录同步失败。
+    // Fail the session index before or after the edit, or the workspace sync in between.
+    // 模拟编辑前后会话索引同步失败，或两者之间工作区同步失败。
     fail_on = step;
-    const auto result = runtime.ask("edit");
-    check(result.status == TurnStatus::Failed && runtime.state().requires_resume);
+    bool tool_uncertain = false;
+    const auto result = runtime.ask("edit", {}, {.tool_finished = [&](auto, const auto&, const ToolResult& tool) {
+        tool_uncertain = tool.failed && tool.publication_uncertain;
+    }});
+    check(result.status == TurnStatus::Failed && result.session == "work");
     check(!fail_on && attempts == 1 && runtime.run_usage().budget.requests == 1);
     const auto fresh = disk->open("work");
-    check(fresh.revision == runtime.state().revision && fresh.has_interrupted_edits());
-    check(runtime.open("work") && history->empty() == (step == 2));
+    if (step == 3) {
+        check(tool_uncertain && result.publication_uncertain && !result.requires_resume);
+        check(result.saved_revision == fresh.revision && result.checkpoint_id == 1);
+        check(!runtime.open("work") && !history->empty());
+    } else {
+        check(result.requires_resume && runtime.state().requires_resume && !result.saved_revision);
+        check(fresh.revision == runtime.state().revision && fresh.has_interrupted_edits());
+        check(runtime.open("work") && history->empty() == (step == 2));
+    }
     std::string text;
     std::getline(std::ifstream(path), text);
     check(text == (step == 2 ? "old" : "new"));
@@ -129,8 +167,16 @@ bool sync_descriptor(int fd) noexcept {
 } // namespace mint::platform（命名空间结束）
 
 int main() {
+    progress_failure();
     edit_failure(2);
+    edit_failure(3);
+    edit_failure(3, true);
     edit_failure(4);
     for (bool hunk : {true, false})
         for (int step : {1, 3, 5}) failure(hunk, step);
 }
+#else
+// Deterministic sync failure injection overrides POSIX publish_exclusive/sync_descriptor.
+// 确定性同步失败注入会重写 POSIX 专属的 publish_exclusive/sync_descriptor。
+int main() { return 0; }
+#endif

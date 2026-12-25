@@ -101,7 +101,7 @@ void AgentRuntime::compact_after_turn(const TurnOptions& options) {
     report.archived = count;
     if (!request) return;
     const auto consumed = usage.budget.snapshot().requests + monitor_->external.requests;
-    if (consumed >= max_steps()) {
+    if (consumed >= options.step_limit(max_steps())) {
         usage.summary_status = SummaryStatus::SkippedLimit;
         return;
     }

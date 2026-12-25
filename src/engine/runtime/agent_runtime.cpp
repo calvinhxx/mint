@@ -2,6 +2,7 @@
 #include "core/cancellation.h"
 #include "monitor.h"
 #include "operation.h"
+#include "task_recovery.h"
 
 #include <functional>
 #include <stdexcept>
@@ -83,13 +84,12 @@ TurnResult AgentRuntime::ask(std::string question, const TurnOptions& options, c
         task_board_ = turn_options.task_board;
     }
     TurnResult result;
-    monitor_->begin(agent_.config(), run_usage_.remaining_nano_usd());
+    result.session = state_.name;
+    monitor_->begin({options.step_limit(max_steps()), agent_.config().max_calls}, run_usage_.remaining_nano_usd());
     std::unique_ptr<EditJournal> journal;
     bool started = false;
-    PausedTask progress;
-    bool worked = false;
+    TaskRecovery recovery(state_, storage_.get(), result);
     bool interrupted = false;
-    const bool continuing = options.mode == TaskMode::Continue;
     try {
         check_cancelled(options.cancelled);
         if (question.find_first_not_of(" \t\r\n") == std::string::npos)
@@ -97,65 +97,14 @@ TurnResult AgentRuntime::ask(std::string question, const TurnOptions& options, c
         // Reject stale snapshots before any provider can reserve or send a request.
         // 在服务预留额度或发送请求前，拒绝使用过期快照。
         if (!state_.name.empty()) repository().check_current(state_);
-        progress.plan_only = options.plan_only(state_.session);
-        const auto& check = agent_.config().verification;
-        if (check && !progress.plan_only)
-            progress.verification = ToolRegistry::action_id(check->name, check->arguments);
-        if (continuing) {
-            const auto& paused = state_.session.paused();
-            if (!paused) throw std::runtime_error("No interrupted task.");
-            if (paused->verification && paused->verification != progress.verification)
-                throw std::runtime_error("Resume with the original verification command.");
-            const auto verification = progress.verification;
-            progress = *paused;
-            progress.verification = verification;
-        } else {
-            const auto& input = options.recovery_prompt ? *options.recovery_prompt : question;
-            if (input.size() <= PausedTask::max_question) progress.question = input;
-            if (options.mode == TaskMode::Approve && !state_.session.history().empty()) {
-                progress.proposal = state_.session.proposal_key(state_.session.history().size() / 2 - 1);
-                progress.plan = state_.session.plan();
-            }
-        }
+        recovery.begin(question, agent_.config(), turn_options);
         if (checkpoints_) {
             if (!state_.name.empty()) journal = repository().edit_journal(state_);
             checkpoints_->begin_turn(journal.get());
             started = true;
         }
         auto observed = monitor_->observe(events, agent_, options, turn_options.task_board.get());
-        observed.guidance_received = [&](std::string_view text) {
-            // A truncated recovery prompt might restart an outdated task. Keep all updates or none.
-            // 恢复问题一旦截断，可能重新启动过期任务。必须保留全部指引，否则禁用本轮恢复。
-            worked = true;
-            if (!progress.question.empty()) {
-                if (text.size() <= PausedTask::max_question - progress.question.size()) progress.question += text;
-                else progress.question.clear();
-            }
-            if (events.guidance_received) events.guidance_received(text);
-        };
-        observed.action_attempted = [&](std::uint64_t key) {
-            if (progress.actions.size() >= PausedTask::max_actions)
-                throw std::runtime_error("Action limit reached for this task. Inspect the workspace before starting a new task.");
-            worked = true;
-            progress.actions.push_back(key);
-            if (events.action_attempted) events.action_attempted(key);
-        };
-        observed.plan_updated = [&, notify = std::move(observed.plan_updated)](const TaskPlan& plan) {
-            progress.plan = plan;
-            notify(plan);
-        };
-        observed.tool_finished = [&, notify = std::move(observed.tool_finished)](
-                std::size_t step, const ToolCall& call, const ToolResult& tool) {
-            worked = true;
-            if (tool.failed) ++progress.failed;
-            else if (!tool.reused) ++progress.succeeded;
-            if (call.name != "update_plan") progress.plan.record(tool.failed, tool.reused);
-            notify(step, call, tool);
-            // A visible but unsynced session revision must be reopened before doing any more work.
-            // 会话版本已可见但同步未确认时，必须先重新加载才能继续。
-            if (state_.requires_resume)
-                throw std::runtime_error("Session sync uncertain. Stopped after the current tool.");
-        };
+        recovery.observe(observed, events);
         result.answer = agent_.ask(state_.session, std::move(question), turn_options, observed);
         result.status = TurnStatus::Completed;
     } catch (const Cancelled& error) {
@@ -175,20 +124,19 @@ TurnResult AgentRuntime::ask(std::string question, const TurnOptions& options, c
     } catch (const TaskStalled& error) {
         interrupted = true;
         result.error = error.what();
+    } catch (const PublicationUncertain& error) {
+        result.publication_uncertain = true;
+        result.error = error.what();
     } catch (const std::exception& error) {
         result.error = error.what();
     } catch (...) {
         result.error = "Unknown turn failure.";
     }
-    if (!result.answered() && worked && !state_.requires_resume && !progress.question.empty() &&
-        (interrupted || continuing || options.mode == TaskMode::Approve)) {
-        state_.session.pause(std::move(progress));
-        if (options.mode == TaskMode::Approve) state_.session.await_approval(false);
-        result.task_paused = true;
-    }
+    recovery.finish(options.mode, interrupted);
     // Drain failed workers to the host callbacks, never back into the worker event buffer.
     // 失败的工作线程事件只能投递给宿主，不能写回工作线程的事件缓冲区。
     finish_turn(result, options, started);
+    result.requires_resume = state_.requires_resume;
     return result;
 }
 
@@ -214,6 +162,7 @@ void AgentRuntime::finish_turn(TurnResult& result, const TurnOptions& options, b
     } completion{*this, result, checkpoint_started};
 
     const auto failed = [&](std::string message) {
+        result.save_failed = true;
         const bool named = !state_.name.empty();
         if (!state_.requires_resume) detach();
         if (result.answered()) {
@@ -227,15 +176,19 @@ void AgentRuntime::finish_turn(TurnResult& result, const TurnOptions& options, b
     try {
         monitor_->flush_workers(options);
         last_usage_ = models_.take_usage();
+        if (last_usage_) last_usage_->step_limit = options.step_limit(max_steps());
         if (checkpoint_started) {
             completion.checkpoint = false;
             result.file_report = checkpoints_->finish_turn();
-            if (result.answered()) state_.session.link_checkpoint(checkpoints_->completed_checkpoint());
+            result.checkpoint_id = checkpoints_->completed_checkpoint();
+            if (result.answered()) state_.session.link_checkpoint(result.checkpoint_id);
         }
         if (state_.requires_resume) return;
         if (result.answered()) compact_after_turn(options);
-        if (!state_.name.empty() && (result.answered() || result.task_paused || (checkpoints_ && checkpoints_->dirty())))
+        if (!state_.name.empty() && (result.answered() || result.task_paused || (checkpoints_ && checkpoints_->dirty()))) {
             persist(state_.name);
+            result.saved_revision = state_.revision;
+        }
     } catch (const std::exception& error) {
         failed(error.what());
     } catch (...) {

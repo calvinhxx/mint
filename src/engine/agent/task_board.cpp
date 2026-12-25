@@ -65,7 +65,7 @@ bool TaskBoard::finish(std::size_t id, TaskState state, std::size_t requests, st
     const auto it = std::find_if(entries_.begin(), entries_.end(),
                                  [id](const Entry& entry) { return entry.info.id == id; });
     if (it == entries_.end() || it->info.charged) return false;
-    it->info.state = state;
+    it->info.state = it->cancelled && state == TaskState::Completed ? TaskState::Cancelled : state;
     it->info.requests = requests;
     it->info.calls = calls;
     it->info.charged = true;

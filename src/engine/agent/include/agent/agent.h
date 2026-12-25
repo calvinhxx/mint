@@ -3,6 +3,7 @@
 #include "agent/backend.h"
 #include "agent/agent_config.h"
 #include "agent/task_board.h"
+#include "core/agent_profile.h"
 #include "core/model.h"
 #include "core/session.h"
 #include "tools/tool_registry.h"
@@ -31,6 +32,10 @@ struct AgentEvents {
     // Labeled text appended to the user's prompt, delivered on the parent thread only.
     // 追加至用户提问的带标签文本，仅在主线程投递。
     std::function<void(std::string_view)> guidance_received{};
+    // Persist worker transitions on the parent thread, even when siblings are still running.
+    // 即使其他子任务仍在执行，也只在主线程保存工作状态变化。
+    std::function<void(const std::vector<WorkerProgress>&)> workers_updated{};
+    std::function<void(std::size_t files, bool verified)> worker_merge_accepted{};
 };
 
 enum class TaskMode { Run, Plan, Approve, Continue };
@@ -61,6 +66,10 @@ struct TurnOptions {
     // 子代理共享初始规则链和解析器，再分别收集与各自访问路径相关的规则。
     ProjectRules project_rules{};
     ProjectResolver resolve_project{};
+    // Gate dynamically toggleable built-in write and shell/job tools per turn.
+    // 按轮次控制可动态切换的内置写入工具与命令/后台任务工具是否向模型暴露。
+    bool allow_write_tools = true;
+    bool allow_command_tools = true;
     bool include_summary = true;
     // Explicit opt-in to model-generated memory. Local excerpts are always kept separately.
     // 显式开启模型语义摘要，本地摘录始终单独保留。
@@ -68,9 +77,18 @@ struct TurnOptions {
     // Optional skill guidance, pre-tool hook, and live task coordination board for the parent turn.
     // 主代理轮次可选的技能指令、工具前置钩子和任务协调看板。
     std::string skill_instructions{};
+    std::string skill_catalog{};
+    std::function<std::string(std::string_view)> load_skill{};
     std::function<std::optional<std::string>(const ToolCall&)> pre_tool{};
     std::function<void(const ToolCall&, const ToolResult&)> post_tool{};
     std::shared_ptr<TaskBoard> task_board{};
+    // Optional stop hook, custom agent profiles, and pre-turn hook note for the parent turn.
+    // 主代理轮次可选的停止钩子、自定义代理配置及前置钩子提示消息。
+    std::function<HookDecision(std::string_view draft_answer)> stop_hook{};
+    std::size_t stop_hook_attempts = 1;
+    std::vector<AgentProfile> agent_profiles{};
+    std::optional<AgentProfile> active_agent{};
+    std::string hook_system_message{};
     // Validate a draft before adding either the answer or its plan to the session.
     // 在将回答及其计划写入会话前，先校验候选回答。
     std::function<std::optional<std::string>(std::string_view)> validate_output{};
@@ -93,6 +111,13 @@ struct TurnOptions {
     // Consume queued user guidance at a parent action boundary. Empty means no change.
     // 在主代理动作之间读取并移除排队的用户指引。空字符串表示没有新指引。
     std::function<std::string()> take_guidance{};
+    bool durable = false;
+
+    std::size_t step_limit(std::size_t configured) const noexcept {
+        if (active_agent && active_agent->max_steps && *active_agent->max_steps < configured)
+            return *active_agent->max_steps;
+        return configured;
+    }
 
     bool plan_only(const Session& session) const {
         if (mode == TaskMode::Approve) return false;
@@ -117,13 +142,22 @@ private:
     const AgentBackend* backend_for(std::size_t id) const;
     bool can_pair() const;
     void preflight_backends(const std::function<bool()>& cancelled) const;
-    void investigate(const AgentTask& task, const TurnOptions& options, AgentReport& report) const;
+    void investigate(const AgentTask& task, const TurnOptions& options, AgentReport& report,
+                     WorkerEdits* edits, std::vector<ToolCall>& staged, const AgentProfile* profile) const;
     struct Execution;
     struct Counts {
+        std::size_t request_limit = 0;
         std::size_t requests = 0;
         std::size_t calls = 0;
         std::size_t children = 0;
         bool repairing = false;
+        std::unique_ptr<WorkerEdits> edits{};
+        std::vector<ToolCall> staged{};
+        bool rejected = false;
+
+        std::size_t remaining_steps() const noexcept {
+            return requests < request_limit ? request_limit - requests : 0;
+        }
     };
 
     std::string run(Session& session, std::string question, const TurnOptions& options, const AgentEvents& events,
@@ -131,10 +165,11 @@ private:
                     std::size_t group_start = 0, std::size_t group_size = 1, std::size_t slot = 0) const;
     std::string verify(const Turn& turn, const TurnOptions& options, const AgentEvents& events,
                        Counts& counts, ToolRegistry::TurnCache& cache, TaskPlan* plan) const;
-    static const ToolSpec& delegation_tool();
+    static const ToolSpec& delegation_tool(bool durable = false, bool editing = false);
     std::vector<ToolResult> delegate(std::span<const ToolCall> pending, Counts& counts,
                                     const AgentEvents& events, const TurnOptions& options,
-                                    const std::function<void(const ToolCall&)>& start) const;
+                                    const std::function<void(const ToolCall&)>& start,
+                                    std::vector<WorkerProgress>& workers) const;
 
     ToolRegistry tools_;
     Model model_;

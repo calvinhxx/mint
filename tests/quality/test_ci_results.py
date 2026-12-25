@@ -34,6 +34,9 @@ class CoverageTest(unittest.TestCase):
             ("linux", "core", "agents"),
             ("win32", "no-shell", "desktop"),
             ("win32", "no-shell", "mcp_client"),
+            ("win32", "desktop", "session_sync"),
+            ("win32", "desktop", "turn_journal"),
+            ("win32", "no-shell", "undo_journal"),
         ):
             with self.subTest(platform=platform, profile=profile, required=required):
                 self.assertFalse(list(errors(report(profile, platform), profile, platform)))

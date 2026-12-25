@@ -43,6 +43,7 @@ struct ToolStarted {
     std::size_t step;
     std::size_t index;
     std::string name;
+    ToolAccess access = ToolAccess::ReadOnly;
 };
 
 struct ToolFinished {

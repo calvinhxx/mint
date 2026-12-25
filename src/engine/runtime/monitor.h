@@ -3,6 +3,7 @@
 #include "runtime/agent_runtime.h"
 
 #include <array>
+#include <map>
 #include <vector>
 
 namespace mint {
@@ -15,7 +16,7 @@ public:
     EventBus bus;
     ExternalUsage external;
 
-    void begin(const AgentConfig& config, std::optional<std::uint64_t> run_balance);
+    void begin(TurnStarted limits, std::optional<std::uint64_t> run_balance);
     AgentEvents observe(const AgentEvents& callbacks, const Agent& agent, const TurnOptions& options,
                         const TaskBoard* board);
     ModelReply operator()(const Turn& turn);
@@ -41,6 +42,7 @@ private:
     BudgetSnapshot budget_;
     std::optional<std::uint64_t> run_balance_;
     std::vector<std::string> tool_names_;
+    std::map<std::string, ToolAccess> tool_access_;
     std::array<std::vector<RuntimeEvent>, AgentConfig::subagent_limit> workers_;
 };
 

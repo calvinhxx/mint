@@ -5,6 +5,8 @@
 
 namespace mint {
 
+bool only_repeated_reads(const Step& step);
+
 void guide_work(const Turn& turn, Step& step, std::size_t requests, std::size_t calls,
                 std::optional<std::size_t> estimate, bool verify);
 
