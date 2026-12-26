@@ -103,7 +103,7 @@ Use strings for dollar amounts and integers for counts. Both `config.json` and e
 
 ### Full-screen chat
 
-Run `mint --tui` for an alternate screen with the model, reasoning effort, active permission policy, last context estimate, input/output token counts, cache hit rate, run cost, attachment count and queued work. Mint reserves the first two rows and anchors the prompt at the bottom. The original screen returns on normal exit. The regular CLI remains the default.
+Run `mint --tui` for an alternate screen with the model, reasoning effort, active permission policy, last context estimate, input/output token counts, cache hit rate, run cost, attachment count, live command progress lines and queued work. Mint reserves the first two rows and anchors the prompt at the bottom. Interactive streaming output also highlights headings, code fences, inline `` `code` ``, `**bold**`, list bullets, and horizontal rules verbatim. The original screen returns on normal exit. The regular CLI remains the default.
 
 Full-screen chat needs a Windows console with [virtual terminal processing](https://learn.microsoft.com/en-us/windows/console/console-virtual-terminal-sequences) or a color-capable POSIX terminal. Use at least 42 columns and 14 rows and keep all three standard streams attached to the terminal. `TERM=dumb`, a nonempty `NO_COLOR`, and unsupported screens fall back to regular chat. Run `mint --doctor` or `/doctor` to check full-screen and turn-control availability. Use regular mode with piped prompts, JSON and one-shot questions.
 

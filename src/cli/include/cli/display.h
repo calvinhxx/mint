@@ -1,9 +1,11 @@
 #pragma once
 
 #include "cli/console.h"
+#include "core/tool.h"
 
 #include <cstddef>
 #include <cstdio>
+#include <map>
 #include <memory>
 #include <span>
 #include <string>
@@ -45,6 +47,9 @@ public:
     void start_wait();
     void stop_wait();
     void observe(const RuntimeEvent& event);
+    // Forward bounded live command output lines to the TUI status row without polluting stdout.
+    // 将受限的实时命令输出行同步到全屏状态栏，不污染标准输出。
+    void command_output(std::string_view chunk);
     void delta(std::string_view text);
     void thinking_delta(std::string_view text);
     void finish(FILE* stream, std::string_view text);
@@ -64,11 +69,13 @@ private:
     bool editing_;
     bool shell_;
     bool delegation_;
+    bool worker_edits_ = false;
     bool plan_changed_ = false;
     bool thinking_open_ = false;
     std::size_t active_task_ = 0;
     std::string preview_;
     std::size_t printed_ = 0;
+    std::map<std::string, ToolAccess> tool_access_{};
     std::unique_ptr<MarkdownWriter> markdown_;
     std::unique_ptr<WaitSpinner> spinner_;
 };

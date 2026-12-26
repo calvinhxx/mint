@@ -96,6 +96,10 @@ int start_conversation(CliOptions cli, const fs::path& root, const UserConfig& d
         }
     }
     auto permissions = make_permissions(cli, defaults, settings);
+    auto command_output_sink = std::make_shared<std::function<void(std::string_view)>>();
+    permissions.approvals.on_command_output = [command_output_sink](std::string_view chunk) {
+        if (*command_output_sink) (*command_output_sink)(chunk);
+    };
     if (cli.verify == "auto") cli.verify = choose_verification(workspace, settings);
     const auto& approvals = permissions.approvals;
     auto config = agent_config(cli, defaults, approvals);
@@ -122,6 +126,7 @@ int start_conversation(CliOptions cli, const fs::path& root, const UserConfig& d
     if (settings.project_skipped_privileged && !cli.json && cli.action != CliAction::Serve)
         print(stderr, "Project .mint/settings.json has servers, hooks, verification or allow rules (pass --trust-project to enable).\n");
     auto host = workspace_host(workspace, root, cli, approvals, settings, std::move(schema));
+    host.workspace.command_output_sink = std::move(command_output_sink);
     if (const auto level = parse_reasoning_effort(reasoning_effort_from_env(&defaults)))
         host.preferences.default_reasoning_effort = *level;
     host.permissions.web = std::move(permissions.web);

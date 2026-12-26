@@ -16,6 +16,7 @@ public:
 
 private:
     void emit(FILE* stream, std::string_view text, bool end);
+    void plain(FILE* stream, std::string_view text, bool end);
     void code(FILE* stream, std::string_view text, bool end);
     void end_line();
 
@@ -24,6 +25,9 @@ private:
     char fence_ = 0;
     bool hash_comments_ = true;
     bool fence_lang_known_ = false;
+    bool inline_code_ = false;
+    bool bold_ = false;
+    bool line_head_ = true;
     char quote_ = 0;
     bool escaped_ = false;
     std::size_t spans_ = 0;

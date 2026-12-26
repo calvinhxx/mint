@@ -68,6 +68,17 @@ ConversationInput read_conversation_input(CliOptions& cli, const WorkspaceHost& 
 int run_conversation(AgentRuntime& runtime, ModelService& registry, CliOptions cli,
                      ProjectSource project, WorkspaceHost host, ConversationInput input) {
     Display display(cli);
+    // Unbind the command output sink before Display is destroyed.
+    // 在 Display 析构前解绑命令输出接收器，避免悬垂引用。
+    struct CommandOutputGuard {
+        std::shared_ptr<std::function<void(std::string_view)>> sink;
+        ~CommandOutputGuard() {
+            if (sink) *sink = {};
+        }
+    } output_guard{host.workspace.command_output_sink};
+    if (output_guard.sink) {
+        *output_guard.sink = [&display](std::string_view chunk) { display.command_output(chunk); };
+    }
     Conversation chat(runtime, display, registry, std::move(cli.models), cli.trace, std::move(project),
                       cli.semantic_summary, std::move(host));
     chat.set_skills(std::move(cli.skills));

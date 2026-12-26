@@ -60,6 +60,9 @@ struct WorkspaceOps {
     std::function<Attachment(std::string_view)> load_attachment{};
     std::function<Attachment()> load_clipboard_attachment{};
     std::function<std::optional<std::string>(std::string_view)> edit_in_external_editor{};
+    // Shared sink bound by the active CLI Display to show live command output in TUI mode.
+    // 由当前 CLI Display 绑定的共享接收器，用于在全屏模式下展示实时命令输出。
+    std::shared_ptr<std::function<void(std::string_view)>> command_output_sink{};
     std::string root_label{};
 };
 

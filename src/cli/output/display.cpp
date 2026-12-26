@@ -9,8 +9,6 @@
 #include "core/text.h"
 
 #include <charconv>
-#include <map>
-#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <variant>
@@ -55,37 +53,6 @@ void print_test_counts(std::string_view output) {
     if (!parse(counts.substr(0, mid), failed) || !parse(counts.substr(mid + separator.size()), total) || failed > total)
         return;
     print(stderr, "  CTest reported  total=" + std::to_string(total) + "  failed=" + std::to_string(failed) + "\n");
-}
-
-// Store per-Display ToolAccess metadata without altering the public display.h header.
-// 按 Display 实例记录 ToolAccess 元数据，无需修改公开头文件 display.h。
-std::mutex& access_mutex() {
-    static std::mutex mutex;
-    return mutex;
-}
-
-std::map<const Display*, std::map<std::string, ToolAccess>>& access_registry() {
-    static std::map<const Display*, std::map<std::string, ToolAccess>> registry;
-    return registry;
-}
-
-void record_tool_access(const Display* owner, const std::string& name, ToolAccess access) {
-    const std::lock_guard lock(access_mutex());
-    access_registry()[owner][name] = access;
-}
-
-void clear_tool_access(const Display* owner) {
-    const std::lock_guard lock(access_mutex());
-    access_registry().erase(owner);
-}
-
-std::optional<ToolAccess> lookup_tool_access(const Display* owner, const std::string& name) {
-    const std::lock_guard lock(access_mutex());
-    const auto found = access_registry().find(owner);
-    if (found == access_registry().end()) return std::nullopt;
-    const auto entry = found->second.find(name);
-    if (entry == found->second.end()) return std::nullopt;
-    return entry->second;
 }
 
 std::string_view access_badge(std::optional<ToolAccess> access) noexcept {
@@ -147,12 +114,11 @@ std::string format_budget_activity(std::string_view prefix, const BudgetSnapshot
 } // namespace（匿名命名空间）
 
 Display::Display(const CliOptions& options)
-    : screen_(options.tui), compact_(screen_.active()), editing_(options.editing), shell_(options.shell), delegation_(options.models.delegation),
+    : screen_(options.tui), compact_(screen_.active()), editing_(options.editing), shell_(options.shell),
+      delegation_(options.models.delegation), worker_edits_(options.delegate_edit),
       markdown_(std::make_unique<MarkdownWriter>()), spinner_(std::make_unique<WaitSpinner>()) {}
 
-Display::~Display() {
-    clear_tool_access(this);
-}
+Display::~Display() = default;
 
 std::string Display::mode() const {
     return shell_ ? (editing_ ? "edit+shell" : "shell") : (editing_ ? "edit" : "");
@@ -176,7 +142,7 @@ void Display::view(std::string_view argument) {
 void Display::reset_tools() {
     hidden_ = 0;
     tool_details_.clear();
-    clear_tool_access(this);
+    tool_access_.clear();
 }
 
 void Display::start_wait() {
@@ -215,7 +181,7 @@ void Display::observe(const RuntimeEvent& event) {
                       (retry->status ? "  HTTP " + std::to_string(retry->status) : "  connection error") +
                       "  waiting " + std::to_string(retry->delay_ms) + " ms\n");
     } else if (const auto* tool = std::get_if<ToolStarted>(&data)) {
-        if (!event.subagent_id) record_tool_access(this, tool->name, tool->access);
+        if (!event.subagent_id) tool_access_[tool->name] = tool->access;
     } else if (const auto* plan = std::get_if<PlanUpdated>(&data)) {
         plan_changed_ = true;
         active_task_ = plan->active_step;
@@ -232,7 +198,8 @@ void Display::observe(const RuntimeEvent& event) {
     } else if (std::holds_alternative<SubagentStarted>(data)) {
         spinner_->stop();
         close_thinking();
-        print(stderr, "  [subagent " + std::to_string(event.subagent_id) + "] investigating (read-only)\n");
+        print(stderr, "  [subagent " + std::to_string(event.subagent_id) +
+                      (worker_edits_ ? "] drafting changes\n" : "] investigating (read-only)\n"));
     } else if (const auto* child = std::get_if<SubagentFinished>(&data)) {
         spinner_->stop();
         close_thinking();
@@ -245,6 +212,28 @@ void Display::observe(const RuntimeEvent& event) {
         if (!event.subagent_id && screen_.active())
             screen_.activity(format_budget_activity("Done", finished->budget));
     }
+}
+
+void Display::command_output(std::string_view chunk) {
+    if (!screen_.active() || chunk.empty()) return;
+    auto cleaned = clean_output(chunk);
+    std::string_view view(cleaned);
+    std::string_view latest;
+    while (!view.empty()) {
+        const auto nl = view.find('\n');
+        auto line = view.substr(0, nl);
+        view.remove_prefix(nl == view.npos ? view.size() : nl + 1);
+        const auto first = line.find_first_not_of(" \t\r");
+        if (first == line.npos) continue;
+        const auto last = line.find_last_not_of(" \t\r");
+        latest = line.substr(first, last - first + 1);
+    }
+    if (latest.empty()) return;
+    std::string snippet(latest);
+    for (char& ch : snippet) {
+        if (ch == '\t' || ch == '\r') ch = ' ';
+    }
+    screen_.activity("Running command · " + truncate_utf8(snippet, 96, "…"));
 }
 
 void Display::thinking_delta(std::string_view text) {
@@ -310,8 +299,8 @@ void Display::finish_plan(const TaskPlan& plan, bool success) const {
 }
 
 bool Display::needs_review(const ToolCall& call) const {
-    if (const auto access = lookup_tool_access(this, call.name)) {
-        return *access == ToolAccess::Write || *access == ToolAccess::Execute;
+    if (const auto it = tool_access_.find(call.name); it != tool_access_.end()) {
+        return it->second == ToolAccess::Write || it->second == ToolAccess::Execute;
     }
     return false;
 }
@@ -345,7 +334,10 @@ AgentEvents Display::events() & {
         spinner_->stop();
         close_thinking();
         if (tool_details_.size() < 32 * 1024) {
-            const auto badge = access_badge(lookup_tool_access(this, call.name));
+            const auto found = tool_access_.find(call.name);
+            const auto badge = access_badge(found != tool_access_.end()
+                                                ? std::optional<ToolAccess>(found->second)
+                                                : std::nullopt);
             const auto status = result.failed ? "failed" : result.reused ? "reused" : "ok";
             std::string card = "┌─ [" + std::to_string(step) + "] " + std::string(badge) + " " +
                                truncate_utf8(clean_output(call.name), 96) + " · " + status;

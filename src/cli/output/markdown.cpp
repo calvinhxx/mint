@@ -17,8 +17,21 @@ bool incomplete_prefix(std::string_view text) {
     const auto indent = text.find_first_not_of(' ');
     if (indent == text.npos) return text.size() <= 3;
     const auto rest = text.substr(indent);
-    return indent <= 3 && rest.size() < 3 && (rest.front() == '~' || rest.front() == '`') &&
+    return indent <= 3 && rest.size() < 3 &&
+           (rest.front() == '~' || rest.front() == '`' ||
+            rest.front() == '-' || rest.front() == '*' || rest.front() == '_') &&
            rest.find_first_not_of(rest.front()) == rest.npos;
+}
+
+bool horizontal_rule(std::string_view text) noexcept {
+    const auto indent = text.find_first_not_of(' ');
+    if (indent == text.npos || indent > 3) return false;
+    auto rest = text.substr(indent);
+    while (!rest.empty() && rest.back() == ' ') rest.remove_suffix(1);
+    if (rest.size() < 3) return false;
+    const char marker = rest.front();
+    if (marker != '-' && marker != '*' && marker != '_') return false;
+    return rest.find_first_not_of(marker) == rest.npos;
 }
 
 char fence_marker(std::string_view text) {
@@ -157,6 +170,84 @@ void MarkdownWriter::code(FILE* stream, std::string_view text, bool end) {
     if (plain < text.size()) console::print(stream, text.substr(plain));
 }
 
+// Highlight inline code, bold spans, and list markers while preserving every character verbatim.
+// 在原样保留每个字符的前提下，流式高亮行内代码、粗体片段与无序列表标记。
+void MarkdownWriter::plain(FILE* stream, std::string_view text, bool end) {
+    using console::Style;
+    const auto active_style = [&] {
+        if (inline_code_) return Style::Cyan;
+        if (bold_) return Style::Bold;
+        return Style::Plain;
+    };
+    const auto emit_span = [&](std::string_view part, Style style) {
+        if (part.empty()) return;
+        if (style == Style::Plain) console::print(stream, part);
+        else {
+            console::print_styled(stream, style, part);
+            ++spans_;
+        }
+    };
+
+    std::size_t pos = 0;
+    if (line_head_) {
+        line_head_ = false;
+        const auto ws = text.find_first_not_of(' ');
+        if (ws != text.npos && !inline_code_ && !bold_ && spans_ < 128) {
+            const auto rest = text.substr(ws);
+            if (rest.size() >= 2 && (rest[0] == '-' || rest[0] == '*' || rest[0] == '+') && rest[1] == ' ') {
+                if (ws > 0) console::print(stream, text.substr(0, ws));
+                emit_span(rest.substr(0, 2), Style::BoldCyan);
+                pos = ws + 2;
+            }
+        }
+    }
+
+    std::size_t seg = pos;
+    for (std::size_t i = pos; i < text.size() && spans_ < 128;) {
+        const char ch = text[i];
+        if (ch == '`') {
+            if (!inline_code_) {
+                emit_span(text.substr(seg, i - seg), active_style());
+                inline_code_ = true;
+                seg = i;
+                ++i;
+            } else {
+                ++i;
+                emit_span(text.substr(seg, i - seg), Style::Cyan);
+                inline_code_ = false;
+                seg = i;
+            }
+            continue;
+        }
+        if (!inline_code_ && ch == '*') {
+            if (i + 1 == text.size() && !end) {
+                emit_span(text.substr(seg, i - seg), active_style());
+                pending_ = "*";
+                seg = text.size();
+                break;
+            }
+            if (i + 1 < text.size() && text[i + 1] == '*') {
+                if (!bold_) {
+                    emit_span(text.substr(seg, i - seg), active_style());
+                    bold_ = true;
+                    seg = i;
+                    i += 2;
+                } else {
+                    i += 2;
+                    emit_span(text.substr(seg, i - seg), Style::Bold);
+                    bold_ = false;
+                    seg = i;
+                }
+                continue;
+            }
+        }
+        ++i;
+    }
+    if (seg < text.size()) {
+        emit_span(text.substr(seg), spans_ < 128 ? active_style() : Style::Plain);
+    }
+}
+
 void MarkdownWriter::emit(FILE* stream, std::string_view text, bool end) {
     std::string joined;
     if (!pending_.empty()) {
@@ -194,10 +285,11 @@ void MarkdownWriter::emit(FILE* stream, std::string_view text, bool end) {
         } else if (fence_) line_ = Line::Code;
         else if (heading(text)) line_ = Line::Heading;
         else if (text.starts_with("> ") || text == ">") line_ = Line::Dim;
+        else if (end && horizontal_rule(text)) line_ = Line::Dim;
         else line_ = Line::Plain;
     }
     if (line_ == Line::Code) code(stream, text, end);
-    else if (line_ == Line::Plain) console::print(stream, text);
+    else if (line_ == Line::Plain) plain(stream, text, end);
     else console::print_styled(stream, line_ == Line::Heading ? console::Style::BoldCyan : console::Style::Dim, text);
 }
 
@@ -222,6 +314,9 @@ void MarkdownWriter::write(FILE* stream, std::string_view chunk) {
 
 void MarkdownWriter::end_line() {
     line_ = Line::Start;
+    inline_code_ = false;
+    bold_ = false;
+    line_head_ = true;
     quote_ = 0;
     escaped_ = false;
     spans_ = 0;
