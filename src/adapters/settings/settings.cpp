@@ -1,9 +1,9 @@
 #include "settings/settings.h"
+#include "config_io.h"
 #include "core/glob.h"
 #include "core/project_path.h"
 #include "core/text.h"
 #include "platform/paths.h"
-#include "platform/publication.h"
 
 #include <nlohmann/json.hpp>
 
@@ -124,22 +124,6 @@ void append_unique(std::vector<std::string>& target, const std::vector<std::stri
     for (const auto& item : source) {
         if (std::ranges::find(target, item) == target.end()) target.push_back(item);
     }
-}
-
-std::optional<std::string> read_regular_config_file(const fs::path& path, std::size_t max_bytes,
-                                                     std::string_view label) {
-    auto read = platform::read_regular_file(path, max_bytes);
-    switch (read.status) {
-    case platform::ReadFileStatus::Ok: return std::move(read.content);
-    case platform::ReadFileStatus::NotFound: return std::nullopt;
-    case platform::ReadFileStatus::NotRegular:
-        throw std::runtime_error(std::string(label) + " must be a regular file without symbolic links.");
-    case platform::ReadFileStatus::TooLarge:
-        throw std::runtime_error(std::string(label) + " exceeds maximum size or cannot be sized.");
-    case platform::ReadFileStatus::Failed:
-        throw std::runtime_error("Cannot read " + std::string(label) + ".");
-    }
-    throw std::runtime_error("Cannot read " + std::string(label) + ".");
 }
 
 } // namespace（匿名命名空间）
@@ -316,7 +300,7 @@ Settings load_settings(const fs::path& workspace_root, bool trust_project) {
     std::optional<fs::path> user_home;
     if (const auto home = platform::mint_home()) {
         user_home = *home;
-        if (const auto user_text = read_regular_config_file(*home / "settings.json", max_settings_bytes, "settings.json")) {
+        if (const auto user_text = settings_detail::read_regular_config_file(*home / "settings.json", max_settings_bytes, "settings.json")) {
             auto user = parse_settings(*user_text, true);
             merged = std::move(user);
             merged.user_loaded = true;
@@ -339,7 +323,7 @@ Settings load_settings(const fs::path& workspace_root, bool trust_project) {
             const auto dot_canon = fs::weakly_canonical(dot_mint, eq_ec);
             if (!eq_ec && user_canon == dot_canon) return merged;
         }
-        if (const auto project_text = read_regular_config_file(dot_mint / "settings.json", max_settings_bytes, "settings.json")) {
+        if (const auto project_text = settings_detail::read_regular_config_file(dot_mint / "settings.json", max_settings_bytes, "settings.json")) {
             // Skip privileged project entries unless the user explicitly trusts this workspace.
             // 未显式信任项目时跳过其中的特权配置项（外部服务、钩子与自动放行规则）。
             auto project = parse_settings(*project_text, trust_project);

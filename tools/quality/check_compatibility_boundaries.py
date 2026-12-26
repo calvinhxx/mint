@@ -34,7 +34,7 @@ PUBLIC = {
     "platform": set(),
     "logging": set(),
     "transport": set(),
-    "providers": {"inference"},
+    "providers": {"inference", "settings"},
     "settings": set(),
     "session": {"session_api"},
     "mcp": {"tools"},
@@ -265,6 +265,8 @@ def violations(path: str, source: str):
                     yield line, "path: use platform::mint_home or platform::environment_path"
                 elif (module == "cli" or group == "engine") and re.match(r'\s*L?"(?:MINT|OPENAI|ANTHROPIC)_', argument):
                     yield line, "config: consume resolved settings from the host or provider"
+                elif module == "app":
+                    yield line, "config: read environment variables in the settings module instead of app"
 
 
 def main() -> int:

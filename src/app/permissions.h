@@ -11,9 +11,8 @@
 
 namespace mint {
 struct CliOptions;
+struct ResolvedConfig;
 struct Settings;
-struct UserConfig;
-struct AgentConfig;
 class WebAccess;
 }
 
@@ -32,8 +31,7 @@ struct SessionPermissions {
     std::function<bool(std::string_view capability)> capability_enabled;
 };
 
-SessionPermissions make_permissions(const CliOptions& cli, const UserConfig& defaults, const Settings& settings);
-std::string describe_configuration(const CliOptions& cli, const UserConfig& defaults,
-                                   const Settings& settings, const AgentConfig& config);
+SessionPermissions make_permissions(const CliOptions& cli, const ResolvedConfig& resolved,
+                                    const Settings& settings);
 
 } // namespace mint::app（命名空间结束）

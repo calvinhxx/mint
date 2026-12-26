@@ -36,11 +36,7 @@ bool is_loopback_endpoint(const std::string& base) noexcept {
 }
 
 bool has_explicit_usd_limit(const UserConfig& defaults) noexcept {
-    const auto non_empty_env = [](const char* name) {
-        const auto* val = std::getenv(name);
-        return val && *val;
-    };
-    return non_empty_env("MINT_RUN_USD") || non_empty_env("MINT_TURN_USD") ||
+    return env_non_empty("MINT_RUN_USD").has_value() || env_non_empty("MINT_TURN_USD").has_value() ||
            (defaults.run_usd && !defaults.run_usd->empty()) ||
            (defaults.turn_usd && !defaults.turn_usd->empty());
 }
@@ -260,11 +256,10 @@ ModelRouter ModelRegistry::configure(const ModelOptions& options, const ModelCat
     if (options.children[0].provider && !options.delegation)
         throw std::runtime_error("--subagent-provider requires --delegate.");
     auto limits = budget_limits_from_env(defaults_);
-    const auto max_retries = budget_env_count("MINT_MAX_RETRIES", defaults_.max_retries.value_or(2), 0, 5);
-    const auto target = budget_env_count("MINT_CONTEXT_BYTES", 0, 4096, 16 * 1024 * 1024);
-    const auto ceiling = budget_env_count("MINT_CONTEXT_TOKENS", 0, 1024, 1'000'000'000);
-    const auto* unpriced_env = std::getenv("MINT_ALLOW_UNPRICED");
-    const bool allow_unpriced = unpriced_env && std::string_view(unpriced_env) == "1" && !has_explicit_usd_limit(defaults_);
+    const auto max_retries = env_count("MINT_MAX_RETRIES", defaults_.max_retries.value_or(2), 0, 5);
+    const auto target = env_count("MINT_CONTEXT_BYTES", 0, 4096, 16 * 1024 * 1024);
+    const auto ceiling = env_count("MINT_CONTEXT_TOKENS", 0, 1024, 1'000'000'000);
+    const bool allow_unpriced = env_flag_enabled("MINT_ALLOW_UNPRICED") && !has_explicit_usd_limit(defaults_);
     const auto primary = routes::primary_route(options.primary, defaults_);
     auto profile = resolve_profile(primary, *this, catalog, ceiling, allow_unpriced);
     limits.price = profile.price;

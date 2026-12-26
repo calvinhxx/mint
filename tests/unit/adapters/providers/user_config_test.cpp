@@ -1,3 +1,5 @@
+#include "settings/env_config.h"
+#include "settings/runtime_config.h"
 #include "settings/settings.h"
 #include "providers/user_config.h"
 #include "support/check.h"
@@ -348,4 +350,118 @@ int main() {
     check(!command_allowed_by_rules("git status | cat", allows), "Pipe accepted");
     check(!command_allowed_by_rules("git status & ctest", allows), "Background & accepted");
     check(!command_allowed_by_rules("git status && $(ctest)", allows), "Command substitution accepted");
+
+    // Verify unified RuntimeConfig resolution precedence, provenance, merging, and formatting.
+    // 验证统一 RuntimeConfig 的优先级解析、来源标记、配置合并与格式化输出。
+    {
+        const mint::test::EnvVar env_sandbox("MINT_SHELL_SANDBOX");
+        const mint::test::EnvVar env_steps("MINT_MAX_STEPS");
+        const mint::test::EnvVar env_calls("MINT_MAX_CALLS");
+        const mint::test::EnvVar env_reads("MINT_MAX_PARALLEL_READS");
+        const mint::test::EnvVar env_subs("MINT_MAX_SUBAGENTS");
+        const mint::test::EnvVar env_searches("MINT_MAX_WEB_SEARCHES");
+        const mint::test::EnvVar env_token("MINT_TEST_MCP_TOKEN");
+
+        UserConfig user = parse_user_config(R"({
+            "sandbox": "workspace-write",
+            "web": {"mode": "ask", "max_searches": 3},
+            "max_steps": 12,
+            "max_calls": 20,
+            "max_parallel_reads": 6,
+            "max_subagents": 4,
+            "summary_mode": "semantic"
+        })");
+        Settings settings = parse_settings(R"({
+            "skills": ["s1", "s2"],
+            "hooks": {"pre_turn": "echo base", "post_tool": "echo post"}
+        })", true);
+        settings.user_loaded = true;
+        settings.project_loaded = true;
+
+        RuntimeConfigInputs inputs;
+        inputs.shell_supported = true;
+        inputs.web_fetch_available = true;
+        inputs.delegation = true;
+        inputs.verify_enabled = true;
+        inputs.trust_project = true;
+        inputs.cli_skills = {"s2", "s3"};
+        inputs.cli_hooks = {{"pre_turn", "echo override"}};
+
+        const auto from_config = resolve_runtime_config(inputs, user, settings);
+        check(from_config.sandbox.value == "workspace-write" && from_config.sandbox.source == "config.json");
+        check(from_config.web_mode.value == "ask" && from_config.web_mode.source == "config.json");
+        check(from_config.max_web_searches == 3);
+        check(from_config.max_steps.value == 12 && from_config.max_steps.source == "config.json");
+        check(from_config.max_calls.value == 20 && from_config.max_calls.source == "config.json");
+        check(from_config.max_parallel_reads.value == 6 && from_config.max_parallel_reads.source == "config.json");
+        check(from_config.max_subagents.value == 4 && from_config.max_subagents.source == "config.json");
+        check(from_config.semantic_summary);
+        check(from_config.skills == std::vector<std::string>({"s1", "s2", "s3"}));
+        check(from_config.hooks.at("pre_turn") == "echo override" && from_config.hooks.at("post_tool") == "echo post");
+
+        const auto formatted = format_configuration(from_config);
+        check(formatted.find("User config.json  loaded\n") != std::string::npos);
+        check(formatted.find("Project settings.json  loaded  (trusted)\n") != std::string::npos);
+        check(formatted.find("Max steps  12  (config.json)\n") != std::string::npos);
+        check(formatted.find("Max subagents  4  (config.json)\n") != std::string::npos);
+        check(formatted.find("Verification  enabled\n") != std::string::npos);
+
+        // ENV overrides config.json, CLI overrides ENV.
+        // 环境变量覆盖 config.json，命令行参数覆盖环境变量。
+        {
+            const mint::test::EnvVar set_sandbox("MINT_SHELL_SANDBOX", "read-only");
+            const mint::test::EnvVar set_steps("MINT_MAX_STEPS", "18");
+            const mint::test::EnvVar set_calls("MINT_MAX_CALLS", "40");
+            const auto from_env = resolve_runtime_config(inputs, user, settings);
+            check(from_env.sandbox.value == "read-only" && from_env.sandbox.source == "MINT_SHELL_SANDBOX");
+            check(from_env.max_steps.value == 18 && from_env.max_steps.source == "MINT_MAX_STEPS");
+            check(from_env.max_calls.value == 40 && from_env.max_calls.source == "MINT_MAX_CALLS");
+
+            RuntimeConfigInputs cli_override = inputs;
+            cli_override.sandbox = "off";
+            cli_override.web = true;
+            cli_override.delegation = false;
+            cli_override.plan_only = true;
+            const auto from_cli = resolve_runtime_config(cli_override, user, settings);
+            check(from_cli.sandbox.value == "off" && from_cli.sandbox.source == "--sandbox");
+            check(from_cli.web_mode.value == "on" && from_cli.web_mode.source == "--web");
+            check(from_cli.hooks.size() == 1 && from_cli.hooks.at("pre_turn") == "echo override");
+            check(format_configuration(from_cli).find("Max subagents") == std::string::npos);
+        }
+
+        // delegate_edit elevates default steps/calls to 16/32 when unset in config and env.
+        // 当配置与环境变量均未指定时，delegate_edit 将默认步数/调用数提升为 16/32。
+        RuntimeConfigInputs worker_inputs;
+        worker_inputs.shell_supported = false;
+        worker_inputs.delegate_edit = true;
+        const auto worker_cfg = resolve_runtime_config(worker_inputs, UserConfig{}, Settings{});
+        check(worker_cfg.sandbox.value == "unavailable" && worker_cfg.sandbox.source == "build");
+        check(worker_cfg.max_steps.value == 16 && worker_cfg.max_steps.source == "default");
+        check(worker_cfg.max_calls.value == 32 && worker_cfg.max_calls.source == "default");
+
+        // Invalid sandbox env rejects when shell is supported.
+        // 支持 Shell 时非法 MINT_SHELL_SANDBOX 值应被拒绝。
+        {
+            const mint::test::EnvVar bad_sandbox("MINT_SHELL_SANDBOX", "bogus");
+            mint::test::expect_error([&] { static_cast<void>(resolve_runtime_config(inputs, user, settings)); });
+        }
+
+        // Merging more than 4 unique skills is rejected.
+        // 合并后超过 4 个不重复技能时应报错。
+        RuntimeConfigInputs too_many_skills = inputs;
+        too_many_skills.cli_skills = {"s3", "s4", "s5"};
+        mint::test::expect_error([&] { static_cast<void>(resolve_runtime_config(too_many_skills, user, settings)); });
+
+        // read_mcp_bearer_token rejects missing or control-character tokens and returns valid ones.
+        // read_mcp_bearer_token 拒绝缺失或含换行符的令牌，并返回合法值。
+        mint::test::expect_error([&] { static_cast<void>(read_mcp_bearer_token("docs", "MINT_TEST_MCP_TOKEN")); });
+        {
+            const mint::test::EnvVar good_tok("MINT_TEST_MCP_TOKEN", "tok-123");
+            check(read_mcp_bearer_token("docs", "MINT_TEST_MCP_TOKEN") == "tok-123");
+        }
+        {
+            const mint::test::EnvVar bad_tok("MINT_TEST_MCP_TOKEN", "bad\ntok");
+            mint::test::expect_error([&] { static_cast<void>(read_mcp_bearer_token("docs", "MINT_TEST_MCP_TOKEN")); });
+        }
+    }
 }

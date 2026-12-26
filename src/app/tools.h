@@ -11,9 +11,9 @@ namespace mint {
 struct CliOptions;
 class LspClient;
 class McpClient;
+struct ResolvedConfig;
 class WebAccess;
 struct Settings;
-struct UserConfig;
 }
 
 namespace mint::app {
@@ -28,10 +28,12 @@ struct ToolSet {
     ToolRegistry registry;
 };
 
-AgentConfig agent_config(const CliOptions& cli, const UserConfig& config, const WorkspaceApprovals& approvals);
+AgentConfig agent_config(const CliOptions& cli, const ResolvedConfig& resolved,
+                         const WorkspaceApprovals& approvals);
 ToolSet connect_tools(const Workspace& workspace, const WorkspaceApprovals& approvals,
                       const std::shared_ptr<WebAccess>& web,
                       const CliOptions& cli, const Settings& settings,
+                      const ResolvedConfig& resolved,
                       const std::filesystem::path& root);
 
 } // namespace mint::app（命名空间结束）

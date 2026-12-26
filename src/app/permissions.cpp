@@ -1,13 +1,11 @@
 #include "permissions.h"
-#include "agent/agent_config.h"
 #include "cli/cli_options.h"
 #include "cli/console.h"
 #include "cli/web.h"
-#include "providers/user_config.h"
+#include "settings/runtime_config.h"
 #include "settings/settings.h"
 
 #include <algorithm>
-#include <cstdlib>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -253,16 +251,11 @@ private:
     Grants turn_;
 };
 
-std::string source(const char* key, bool configured) {
-    if (std::getenv(key)) return key;
-    return configured ? "config.json" : "default";
-}
-
-WebAccess::Mode web_mode(const CliOptions& cli, const UserConfig& defaults) {
-    using Mode = WebAccess::Mode;
-    if (cli.web) return Mode::On;
-    if (!web_fetch_available() || defaults.web_mode == "off") return Mode::Off;
-    return defaults.web_mode == "ask" ? Mode::Ask : Mode::Auto;
+WebAccess::Mode parse_web_mode(std::string_view mode) noexcept {
+    if (mode == "on") return WebAccess::Mode::On;
+    if (mode == "off") return WebAccess::Mode::Off;
+    if (mode == "ask") return WebAccess::Mode::Ask;
+    return WebAccess::Mode::Auto;
 }
 
 std::string permission_summary(const CliOptions& cli, const Settings& settings,
@@ -298,11 +291,11 @@ std::string permission_summary(const CliOptions& cli, const Settings& settings,
 
 } // namespace（匿名命名空间）
 
-SessionPermissions make_permissions(const CliOptions& cli, const UserConfig& defaults, const Settings& settings) {
+SessionPermissions make_permissions(const CliOptions& cli, const ResolvedConfig& resolved,
+                                    const Settings& settings) {
     SessionPermissions result;
     auto& approvals = result.approvals;
-    const auto* env = std::getenv("MINT_SHELL_SANDBOX");
-    const auto mode = cli.sandbox.value_or(env ? std::string(env) : defaults.sandbox.value_or("off"));
+    const auto& mode = resolved.sandbox.value;
     const auto caps = Workspace::capabilities();
     const bool supported = caps.shell;
     if (supported) {
@@ -310,7 +303,7 @@ SessionPermissions make_permissions(const CliOptions& cli, const UserConfig& def
         else if (mode == "read-only") approvals.sandbox = ShellSandbox::ReadOnly;
         else if (mode != "off") throw std::runtime_error("Expected shell sandbox mode off, workspace-write or read-only.");
     }
-    const bool uses_hooks = !cli.hooks.empty() || (!cli.plan_only && !settings.hooks.empty());
+    const bool uses_hooks = !resolved.hooks.empty();
     if ((cli.shell || uses_hooks) && approvals.sandbox != ShellSandbox::Off && !Workspace::sandbox_info().available)
         throw std::runtime_error("Requested shell sandbox policy is unavailable on this platform. "
                                  "Use --sandbox off to run unsandboxed.");
@@ -318,14 +311,12 @@ SessionPermissions make_permissions(const CliOptions& cli, const UserConfig& def
     // 仅在交互式会话中启用动态权限切换，单次提问、--json 和 --serve 保持启动时静态权限。
     const bool interactive = cli.action == CliAction::Run && !cli.question.has_value() &&
                              !cli.json && console::is_terminal(stdin) && console::is_terminal(stderr);
-    const auto search_limit = budget_env_count("MINT_MAX_WEB_SEARCHES", defaults.max_web_searches.value_or(2),
-                                               0, UserConfig::web_search_limit);
-    result.web = std::make_shared<WebAccess>(web_mode(cli, defaults), interactive, search_limit);
+    result.web = std::make_shared<WebAccess>(parse_web_mode(resolved.web_mode.value), interactive,
+                                             resolved.max_web_searches);
     approvals.web = result.web->mode() == WebAccess::Mode::On;
     if (result.web->prompt_model())
         approvals.approve_web = [web = result.web](const std::string& url) { return web->approve_model(url); };
-    if (const auto* allow = std::getenv("MINT_WEB_ALLOW_LOOPBACK"))
-        approvals.web_allow_loopback = std::string_view(allow) == "1";
+    approvals.web_allow_loopback = resolved.web_allow_loopback;
     const auto perm_mode = cli.approval_mode();
     // --serve handles interactive approvals over JSONL RPC instead of requiring a TTY.
     // --serve 通过 JSONL RPC 处理交互审批，无需绑定终端。
@@ -342,12 +333,9 @@ SessionPermissions make_permissions(const CliOptions& cli, const UserConfig& def
         approvals.edit = [state](const EditApproval& request) { return state->confirm(request); };
     if (cli.shell || (interactive && caps.shell))
         approvals.command = [state](const CommandApproval& request) { return state->confirm(request); };
-    const auto origin = cli.sandbox ? "--sandbox" : source("MINT_SHELL_SANDBOX", defaults.sandbox.has_value());
-    const auto web_origin = cli.web ? "--web" : defaults.web_mode ? "config.json" : "default";
-    const auto summary = permission_summary(cli, settings, supported ? mode : "unavailable", supported ? origin : "build",
-                                            *result.web, web_origin, perm_mode);
-    result.snapshot = [state, web = result.web,
-                       sandbox = supported ? mode : std::string("unavailable")] {
+    const auto summary = permission_summary(cli, settings, mode, resolved.sandbox.source,
+                                            *result.web, resolved.web_mode.source, perm_mode);
+    result.snapshot = [state, web = result.web, sandbox = mode] {
         return state->snapshot(sandbox, *web);
     };
     result.describe = [snapshot = result.snapshot, state, web = result.web, summary] {
@@ -374,30 +362,6 @@ SessionPermissions make_permissions(const CliOptions& cli, const UserConfig& def
     };
     result.set_mode = [state](std::string_view mode_text) { state->set_mode(mode_text); };
     result.capability_enabled = [state](std::string_view cap) { return state->capability_enabled(cap); };
-    return result;
-}
-
-std::string describe_configuration(const CliOptions& cli, const UserConfig& defaults,
-                                   const Settings& settings, const AgentConfig& config) {
-    const auto loaded = [](bool value) { return value ? "loaded" : "absent"; };
-    std::string result = "User config.json  ";
-    result += loaded(defaults.loaded);
-    result += "\nUser settings.json  ";
-    result += loaded(settings.user_loaded);
-    result += "\nProject settings.json  ";
-    result += loaded(settings.project_loaded);
-    result += cli.trust_project ? "  (trusted)\n" : "  (untrusted)\n";
-    const auto add = [&](const char* label, std::size_t value, const char* key, bool configured) {
-        result += label;
-        result += "  " + std::to_string(value) + "  (" + source(key, configured) + ")\n";
-    };
-    add("Max steps", config.max_steps, "MINT_MAX_STEPS", defaults.max_steps.has_value());
-    add("Max calls", config.max_calls, "MINT_MAX_CALLS", defaults.max_calls.has_value());
-    add("Parallel reads", config.max_parallel_reads, "MINT_MAX_PARALLEL_READS", defaults.max_parallel_reads.has_value());
-    if (config.delegation)
-        add("Max subagents", config.max_subagents, "MINT_MAX_SUBAGENTS", defaults.max_subagents.has_value());
-    result += "Verification  ";
-    result += cli.verify ? "enabled\n" : "disabled\n";
     return result;
 }
 

@@ -4,7 +4,7 @@
 #include "cli/cli_options.h"
 #include "cli/console.h"
 #include "cli/json_events.h"
-#include "settings/settings.h"
+#include "settings/runtime_config.h"
 #include "providers/user_config.h"
 #include "session/model_preferences.h"
 #include "session/prompt_history.h"
@@ -109,7 +109,7 @@ std::vector<std::string> verification_labels(const std::vector<VerificationCheck
 
 WorkspaceHost workspace_host(Workspace workspace, const std::filesystem::path& root,
                              const CliOptions& cli, const WorkspaceApprovals& approvals,
-                             const Settings& settings, std::optional<OutputSchema> schema) {
+                             const ResolvedConfig& resolved, std::optional<OutputSchema> schema) {
     WorkspaceHost host;
     host.permissions.serving = cli.action == CliAction::Serve;
     if (web_fetch_available()) {
@@ -240,17 +240,14 @@ WorkspaceHost workspace_host(Workspace workspace, const std::filesystem::path& r
         return expand_custom_command(*doc, argument);
     };
 
-    // Merge settings.json hooks (when not in plan mode) with CLI --hook overrides.
-    // 非规划模式下合并 settings.json 中的钩子，并由 CLI --hook 按事件覆盖。
-    std::map<std::string, std::string> hooks;
-    if (!cli.plan_only && Workspace::capabilities().shell) hooks = settings.hooks;
-    for (const auto& [event, cmd] : cli.hooks) hooks[event] = cmd;
-    if (!hooks.empty() && Workspace::capabilities().shell) {
-        const auto timeout = static_cast<std::int64_t>(budget_env_count("MINT_HOOK_TIMEOUT_SECONDS", 5, 1, 30));
-        host.extensions.has_pre_tool_hook = hooks.contains("pre_tool");
-        host.extensions.has_post_tool_hook = hooks.contains("post_tool");
-        host.extensions.has_stop_hook = hooks.contains("stop");
-        host.extensions.run_hook = [workspace, hooks = std::move(hooks), timeout, sandbox](
+    // Wire pre-resolved hooks and timeout from ResolvedConfig.
+    // 接入 ResolvedConfig 中统一解析后的钩子与超时时间。
+    if (!resolved.hooks.empty() && Workspace::capabilities().shell) {
+        const auto timeout = static_cast<std::int64_t>(resolved.hook_timeout_seconds);
+        host.extensions.has_pre_tool_hook = resolved.hooks.contains("pre_tool");
+        host.extensions.has_post_tool_hook = resolved.hooks.contains("post_tool");
+        host.extensions.has_stop_hook = resolved.hooks.contains("stop");
+        host.extensions.run_hook = [workspace, hooks = resolved.hooks, timeout, sandbox](
                 auto event, auto model, auto session, auto detail, auto arguments_json,
                 const auto& cancelled) -> HookDecision {
             const auto it = hooks.find(std::string(event));

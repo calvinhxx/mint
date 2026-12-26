@@ -1,18 +1,14 @@
-#include "providers/user_config.h"
-#include "budget_config.h"
-#include "routes.h"
-#include "common/model_id.h"
-#include "core/text.h"
+#include "settings/user_config.h"
+#include "config_io.h"
+#include "settings/env_config.h"
 #include "core/reasoning.h"
+#include "core/text.h"
 #include "platform/paths.h"
-#include "platform/publication.h"
-#include "platform/keychain.h"
 
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
-#include <filesystem>
-#include <optional>
+#include <array>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -22,8 +18,26 @@ namespace mint {
 namespace {
 
 using Json = nlohmann::json;
-namespace fs = std::filesystem;
 constexpr std::size_t max_config_bytes = 64 * 1024;
+constexpr std::uint64_t minimum_output_tokens = 16;
+constexpr std::array<std::string_view, 6> known_providers{
+    "openai", "openai-compatible", "openai-chat", "ollama", "anthropic", "google",
+};
+
+bool is_known_provider(std::string_view provider) noexcept {
+    return std::ranges::find(known_providers, provider) != known_providers.end();
+}
+
+bool valid_gemini_id(std::string_view name) {
+    constexpr std::string_view allowed = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-";
+    return !name.empty() && name.size() <= 256 && name.find_first_of("._-") != 0 &&
+           name.find_first_not_of(allowed) == name.npos;
+}
+
+bool valid_model_id(std::string_view name) {
+    return !name.empty() && name.size() <= 256 && !name.starts_with('-') &&
+           name.find_first_of(" \t\r\n") == name.npos && is_text(name) && !unsafe_display(name);
+}
 
 bool forbidden_key(std::string_view key) {
     for (const auto* name : {"edit", "shell", "api_key", "openai_api_key", "anthropic_api_key",
@@ -55,22 +69,6 @@ std::uint64_t require_uint(const std::string& key, const Json& value,
     if (number < minimum || number > maximum)
         throw std::runtime_error("Out-of-range integer for config.json key: " + key);
     return number;
-}
-
-std::optional<std::string> read_regular_config_file(const fs::path& path, std::size_t max_bytes,
-                                                     std::string_view label) {
-    const auto read = platform::read_regular_file(path, max_bytes);
-    switch (read.status) {
-    case platform::ReadFileStatus::Ok: return read.content;
-    case platform::ReadFileStatus::NotFound: return std::nullopt;
-    case platform::ReadFileStatus::NotRegular:
-        throw std::runtime_error(std::string(label) + " must be a regular file without symbolic links.");
-    case platform::ReadFileStatus::TooLarge:
-        throw std::runtime_error(std::string(label) + " exceeds 64 KiB or cannot be sized.");
-    case platform::ReadFileStatus::Failed:
-        throw std::runtime_error("Cannot read " + std::string(label) + ".");
-    }
-    throw std::runtime_error("Cannot read " + std::string(label) + ".");
 }
 
 } // namespace（匿名命名空间）
@@ -129,10 +127,10 @@ UserConfig parse_user_config(std::string_view text) {
                 auto qualified = require_string(key, item);
                 const std::string_view full = qualified;
                 const auto colon = full.find(':');
-                const auto vendors = routes::vendors();
-                const auto vendor = std::ranges::find(vendors, full.substr(0, colon), &routes::ProviderDefaults::name);
-                if (colon == full.npos || vendor == vendors.end() || !valid_model_id(full.substr(colon + 1)) ||
-                    (vendor->api == Api::Gemini && !valid_gemini_id(full.substr(colon + 1))))
+                const auto vendor = colon == full.npos ? std::string_view{} : full.substr(0, colon);
+                const auto model = colon == full.npos ? std::string_view{} : full.substr(colon + 1);
+                if (colon == full.npos || !is_known_provider(vendor) || !valid_model_id(model) ||
+                    (vendor == "google" && !valid_gemini_id(model)))
                     throw std::runtime_error("Expected PROVIDER:MODEL in config.json favorite_models.");
                 auto& favorites = config.favorite_models;
                 if (std::ranges::find(favorites, qualified) == favorites.end())
@@ -140,14 +138,14 @@ UserConfig parse_user_config(std::string_view text) {
             }
         } else if (key == "price_per_mtok") {
             const auto text_val = require_string(key, value);
-            static_cast<void>(parse_price("price_per_mtok", text_val));
+            static_cast<void>(parse_price_spec("price_per_mtok", text_val));
             config.price_per_mtok = text_val;
         } else if (key == "subagent_provider") config.subagent_provider = require_string(key, value);
         else if (key == "subagent_model") config.subagent_model = require_string(key, value);
         else if (key == "subagent_base_url") config.subagent_base_url = require_string(key, value);
         else if (key == "subagent_price_per_mtok") {
             const auto text_val = require_string(key, value);
-            static_cast<void>(parse_price("subagent_price_per_mtok", text_val));
+            static_cast<void>(parse_price_spec("subagent_price_per_mtok", text_val));
             config.subagent_price_per_mtok = text_val;
         } else if (key == "summary_mode") {
             const auto mode = require_string(key, value);
@@ -184,23 +182,23 @@ UserConfig parse_user_config(std::string_view text) {
         } else if (key == "max_subagents") {
             config.max_subagents = static_cast<std::size_t>(require_uint(key, value, 1, 8));
         } else if (key == "max_output_tokens") {
-            config.max_output_tokens = require_uint(key, value, TurnBudget::minimum_output, 1'000'000);
+            config.max_output_tokens = require_uint(key, value, minimum_output_tokens, 1'000'000);
         } else if (key == "turn_input_tokens") {
             config.turn_input_tokens = require_uint(key, value, 1, 100'000'000);
         } else if (key == "turn_output_tokens") {
-            config.turn_output_tokens = require_uint(key, value, TurnBudget::minimum_output, 100'000'000);
+            config.turn_output_tokens = require_uint(key, value, minimum_output_tokens, 100'000'000);
         } else if (key == "turn_usd") {
             const auto usd = require_string(key, value);
-            if (!budget_config::decimal("turn_usd", usd, 1'000'000'000, 1000))
+            if (!parse_decimal_scaled("turn_usd", usd, 1'000'000'000, 1000))
                 throw std::runtime_error("Invalid value for turn_usd");
             config.turn_usd = usd;
         } else if (key == "summary_usd") {
             const auto usd = require_string(key, value);
-            static_cast<void>(budget_config::decimal("summary_usd", usd, 1'000'000'000, 1000));
+            static_cast<void>(parse_decimal_scaled("summary_usd", usd, 1'000'000'000, 1000));
             config.summary_usd = usd;
         } else if (key == "run_usd") {
             const auto usd = require_string(key, value);
-            static_cast<void>(budget_config::decimal("run_usd", usd, 1'000'000'000, 1000));
+            static_cast<void>(parse_decimal_scaled("run_usd", usd, 1'000'000'000, 1000));
             config.run_usd = usd;
         } else if (key == "max_retries") {
             config.max_retries = static_cast<std::size_t>(require_uint(key, value, 0, 5));
@@ -214,40 +212,6 @@ UserConfig parse_user_config(std::string_view text) {
         }
     }
     return config;
-}
-
-namespace {
-
-std::string credential_store_label() {
-    const auto name = platform::keychain_backend_name();
-    if (name.empty() || name == "unavailable") return "Credential store";
-    return std::string(name);
-}
-
-} // namespace（匿名命名空间）
-
-bool keychain_supported() noexcept { return platform::keychain_available(); }
-
-std::string_view keychain_backend_name() noexcept { return platform::keychain_backend_name(); }
-
-void store_provider_key(std::string_view provider, std::string_view key) {
-    if (!official(provider))
-        throw std::runtime_error(credential_store_label() + " requires a supported official provider.");
-    if (key.empty() || key.size() > 4096 || !std::ranges::all_of(key, [](char c) { return c > 32 && c < 127; }))
-        throw std::runtime_error("Expected a nonempty API key without spaces or control characters.");
-    const auto entries = routes::vendors();
-    const auto item = std::ranges::find(entries, provider, &routes::ProviderDefaults::name);
-    if (item == entries.end()) throw std::runtime_error("Unknown provider.");
-    platform::store_keychain_key(item->key_variable, key);
-}
-
-void delete_provider_key(std::string_view provider) {
-    if (!official(provider))
-        throw std::runtime_error(credential_store_label() + " requires a supported official provider.");
-    const auto entries = routes::vendors();
-    const auto item = std::ranges::find(entries, provider, &routes::ProviderDefaults::name);
-    if (item == entries.end()) throw std::runtime_error("Unknown provider.");
-    platform::delete_keychain_key(item->key_variable);
 }
 
 std::string change_model_preference(std::string_view text, std::string_view action,
@@ -269,9 +233,8 @@ std::string change_model_preference(std::string_view text, std::string_view acti
         if ((current.base_url || current.price_per_mtok || current.subagent_base_url) &&
             current.provider.value_or("openai") != provider)
             throw std::runtime_error("Review provider-specific endpoint or price overrides in config.json first.");
-        const auto vendors = routes::vendors();
-        const auto item = std::ranges::find(vendors, provider, &routes::ProviderDefaults::name);
-        if (item == vendors.end() || !valid_model_id(model) || (item->api == Api::Gemini && !valid_gemini_id(model)))
+        if (!is_known_provider(provider) || !valid_model_id(model) ||
+            (provider == "google" && !valid_gemini_id(model)))
             throw std::runtime_error("Invalid provider or model.");
         data["provider"] = provider;
         data["model"] = model;
@@ -292,7 +255,7 @@ std::string change_model_preference(std::string_view text, std::string_view acti
 UserConfig load_user_config() {
     const auto home = platform::mint_home();
     if (!home) return {};
-    const auto text = read_regular_config_file(*home / "config.json", max_config_bytes, "config.json");
+    const auto text = settings_detail::read_regular_config_file(*home / "config.json", max_config_bytes, "config.json");
     return text ? parse_user_config(*text) : UserConfig{};
 }
 

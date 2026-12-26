@@ -11,8 +11,10 @@
 #include "cli/web.h"
 #include "logging/log.h"
 #include "providers/model_registry.h"
+#include "settings/env_config.h"
+#include "settings/runtime_config.h"
 #include "settings/settings.h"
-#include "providers/user_config.h"
+#include "settings/user_config.h"
 #include "runtime/agent_runtime.h"
 #include "session/session_store.h"
 #include "workspace/agents.h"
@@ -95,39 +97,46 @@ int start_conversation(CliOptions cli, const fs::path& root, const UserConfig& d
             }
         }
     }
-    auto permissions = make_permissions(cli, defaults, settings);
+    const RuntimeConfigInputs config_inputs{
+        .sandbox = cli.sandbox,
+        .web = cli.web,
+        .summary_set = cli.summary_set,
+        .semantic_summary = cli.semantic_summary,
+        .delegate_edit = cli.delegate_edit,
+        .delegation = cli.models.delegation,
+        .verify_enabled = cli.verify.has_value(),
+        .plan_only = cli.plan_only,
+        .shell_supported = Workspace::capabilities().shell,
+        .web_fetch_available = web_fetch_available(),
+        .trust_project = cli.trust_project,
+        .cli_skills = cli.skills,
+        .cli_hooks = cli.hooks,
+    };
+    const auto resolved = resolve_runtime_config(config_inputs, defaults, settings);
+    auto permissions = make_permissions(cli, resolved, settings);
     auto command_output_sink = std::make_shared<std::function<void(std::string_view)>>();
     permissions.approvals.on_command_output = [command_output_sink](std::string_view chunk) {
         if (*command_output_sink) (*command_output_sink)(chunk);
     };
     if (cli.verify == "auto") cli.verify = choose_verification(workspace, settings);
     const auto& approvals = permissions.approvals;
-    auto config = agent_config(cli, defaults, approvals);
+    auto config = agent_config(cli, resolved, approvals);
     if (cli.delegate_edit) config.worker_edits = worker_edits(workspace, approvals.edit);
     std::optional<OutputSchema> schema;
     if (cli.output_schema) {
         schema = load_output_schema(*cli.output_schema);
         config.instructions += "\n" + output_schema_instruction(*schema);
     }
-    // Merge settings.json skills with CLI --skill flags before validating and launching servers.
-    // 在校验和启动外部服务前合并 settings.json 中的技能与 CLI --skill 参数。
-    std::vector<std::string> merged_skills = settings.skills;
-    for (const auto& name : cli.skills) {
-        if (std::ranges::find(merged_skills, name) == merged_skills.end())
-            merged_skills.push_back(name);
-    }
-    if (merged_skills.size() > 4)
-        throw std::runtime_error("At most 4 active skills are supported (including settings.json).");
-    cli.skills = std::move(merged_skills);
+    cli.skills = resolved.skills;
     // Validate local inputs before launching any external server.
     // 启动外部服务之前先校验本地输入。
     for (const auto& skill : cli.skills) static_cast<void>(load_skill(root, skill));
     if (cli.agent) static_cast<void>(load_agent_profile(root, *cli.agent));
     if (settings.project_skipped_privileged && !cli.json && cli.action != CliAction::Serve)
         print(stderr, "Project .mint/settings.json has servers, hooks, verification or allow rules (pass --trust-project to enable).\n");
-    auto host = workspace_host(workspace, root, cli, approvals, settings, std::move(schema));
+    auto host = workspace_host(workspace, root, cli, approvals, resolved, std::move(schema));
     host.workspace.command_output_sink = std::move(command_output_sink);
-    if (const auto level = parse_reasoning_effort(reasoning_effort_from_env(&defaults)))
+    if (const auto level = parse_reasoning_effort(resolved.default_reasoning_effort))
         host.preferences.default_reasoning_effort = *level;
     host.permissions.web = std::move(permissions.web);
     host.permissions.permission_report = std::move(permissions.describe);
@@ -137,7 +146,7 @@ int start_conversation(CliOptions cli, const fs::path& root, const UserConfig& d
     host.permissions.set_capability = std::move(permissions.set_capability);
     host.permissions.set_permission_mode = std::move(permissions.set_mode);
     host.permissions.capability_enabled = std::move(permissions.capability_enabled);
-    host.permissions.configuration = describe_configuration(cli, defaults, settings, config);
+    host.permissions.configuration = format_configuration(resolved);
     auto input = read_conversation_input(cli, host);
     for (const auto& path : cli.attachments)
         input.attachments.push_back(host.workspace.load_attachment(path));
@@ -146,7 +155,7 @@ int start_conversation(CliOptions cli, const fs::path& root, const UserConfig& d
     const bool clean = input.kind == ConversationInput::Kind::NoChanges;
     ToolSet tools;
     if (!clean) {
-        tools = connect_tools(workspace, approvals, host.permissions.web, cli, settings, root);
+        tools = connect_tools(workspace, approvals, host.permissions.web, cli, settings, resolved, root);
     }
     host.extensions.list_mcp = [summary = std::move(tools.mcp_summary)] {
         return summary.empty() ? std::string("No MCP servers connected.\n") : summary;

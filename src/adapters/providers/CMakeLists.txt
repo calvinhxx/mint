@@ -20,8 +20,8 @@ mint_add_library(mint_providers
     common/usage.cpp
     common/wire_codec.cpp
     config/budget_config.cpp
+    config/keychain_config.cpp
     config/routes.cpp
-    config/user_config.cpp
     google/gemini.cpp
     google/gemini_codec.cpp
     google/gemini_usage.cpp
@@ -33,6 +33,6 @@ mint_add_library(mint_providers
 )
 target_include_directories(mint_providers PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(mint_providers
-    PUBLIC mint_inference
+    PUBLIC mint_inference mint_settings
     PRIVATE mint_platform mint_transport nlohmann_json::nlohmann_json
 )
