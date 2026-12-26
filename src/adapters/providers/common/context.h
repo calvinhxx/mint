@@ -35,6 +35,8 @@ private:
     ConversationSummary summary_;
     std::size_t archived_bytes_ = 0;
     std::size_t compacted_bytes_ = 0;
+    std::size_t last_messages_size_ = 0;
+    std::size_t last_steps_size_ = 0;
     ContextReport report_;
 };
 

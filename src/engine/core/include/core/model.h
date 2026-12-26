@@ -123,6 +123,9 @@ struct Turn {
     // Check one group-local slot. A withdrawn worker cannot stand in for a different sibling.
     // 按组内槽位检查取消状态，退出的工作线程不能替其他同伴通过预留检查。
     std::function<bool(std::size_t)> slot_cancelled{};
+    // Compaction may retry the first step within the same turn and budget.
+    // 压缩后可能在同一轮内重试第一步，沿用本轮预算。
+    bool context_compacted = false;
 };
 
 using Model = std::function<ModelReply(const Turn&)>;

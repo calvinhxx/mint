@@ -15,6 +15,7 @@ public:
     explicit Monitor(ModelRouter& models) : models_(models) {}
     EventBus bus;
     ExternalUsage external;
+    std::size_t steps_used = 0;
 
     void begin(TurnStarted limits, std::optional<std::uint64_t> run_balance);
     AgentEvents observe(const AgentEvents& callbacks, const Agent& agent, const TurnOptions& options,

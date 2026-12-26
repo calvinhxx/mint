@@ -313,7 +313,11 @@ HttpResponse HttpProvider::exchange(const Turn& turn, TurnBudget& budget, std::s
                                      req_suffix);
         throw ProviderUnavailable("API rate limit or quota exceeded (429)." + req_suffix);
     }
+    // Release pending hold only on confirmed context-limit rejections so compaction retries can proceed,
+    // while keeping accounting conservative on 401/403/other errors.
+    // 仅在确认上下文超限拒绝时释放挂起预留以便压缩重试，401/403 等错误继续保持保守记账。
     if (is_context_limit_error(reply.status, detail)) {
+        budget.release_pending();
         const char* reason = has_token("context_length_exceeded") ? "context_length_exceeded"
                              : has_token("string_above_max_length") ? "string_above_max_length"
                                                                     : "context_limit";

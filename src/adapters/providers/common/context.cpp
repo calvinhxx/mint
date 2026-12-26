@@ -465,7 +465,7 @@ std::string reserve_and_finalize(Json& body, Json& input,
         const auto estimate = fallback_tokens + attachments.token_estimate;
         if ((window.input && estimate > window.input) || estimate > policy.window ||
             policy.window - estimate < TurnBudget::minimum_output)
-            throw std::runtime_error("Estimated prompt exceeds the model input window. Narrow the question or tool output.");
+            throw ContextLengthExceeded("Estimated prompt exceeds the model input window. Narrow the question or tool output.");
         output_room = std::min(output_room, policy.window - estimate);
     }
     const bool calibrated = prefix.bytes && prefix.bytes <= bytes.size() && prior && prior->matches(input, codec);
@@ -504,6 +504,19 @@ std::string ContextWindow::encode(Json body, const Turn& turn, std::size_t targe
     const auto policy = context_policy(window, budget.output_limit());
     const auto notice = codec.omitted_notice();
     auto& input = body[codec.messages_field()] = Json::array();
+
+    // Reset projection state on mid-turn compaction or same-step retry so offsets never underflow.
+    // 轮次内压缩或同一步重试时重置投影状态，防止偏移量下溢或越界。
+    if (turn.messages.size() < last_messages_size_ || report_.omitted > turn.messages.size() / 2 ||
+        (!turn.steps.empty() && turn.steps.size() <= last_steps_size_)) {
+        replays_.reset();
+        excerpts_.clear();
+        compacted_bytes_ = 0;
+        report_.omitted = 0;
+        report_.removed = 0;
+        report_.shortened = 0;
+        report_.bytes = 0;
+    }
 
     // Parse each step's replay payload once per turn instead of re-parsing on every follow-up step.
     // 每轮仅解析一次各步骤的回放数据，避免后续步骤重复解析。
@@ -596,6 +609,8 @@ std::string ContextWindow::encode(Json body, const Turn& turn, std::size_t targe
     update_context_report(report_, turn, final_bytes.size(), removed, excerpts_.size(), omitted, project_wire,
                           history, initial_bytes, initial_removed, measured_requests, input_estimate,
                           summary_, notes);
+    last_messages_size_ = turn.messages.size();
+    last_steps_size_ = turn.steps.size();
     if (turn.forget_result)
         for (auto id : forgotten) turn.forget_result(id);
     return final_bytes;

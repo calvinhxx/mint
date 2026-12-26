@@ -182,7 +182,7 @@ ModelReply ModelRouter::operator()(const Turn& turn, std::optional<std::uint64_t
     // The scheduler joins the group before the next parent request or serial child.
     // 调度器会先等待整个任务组结束，再恢复主代理或启动串行子代理。
     if (!turn.subagent || (!turn.parallel_subagent && turn.steps.empty())) collect_children();
-    if (!turn.subagent && turn.steps.empty()) {
+    if (!turn.subagent && turn.steps.empty() && !turn.context_compacted) {
         initial_input_.reset();
         final_input_.reset();
         final_output_.reset();

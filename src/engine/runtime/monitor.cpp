@@ -25,6 +25,7 @@ void AgentRuntime::Monitor::begin(TurnStarted limits, std::optional<std::uint64_
     tool_access_.clear();
     ++turn_id_;
     sequence_ = errors_ = started_ = finished_ = 0;
+    steps_used = 0;
     budget_ = {};
     run_balance_ = run_balance;
     external = {};
@@ -45,6 +46,9 @@ std::size_t AgentRuntime::Monitor::finish(TurnStatus status, const BudgetSnapsho
 }
 
 ModelReply AgentRuntime::Monitor::operator()(const Turn& turn) {
+    // A rejected inference still uses a step. Workers report their steps after joining.
+    // 被拒绝的推理仍消耗一步，子代理在汇合后报告各自消耗的步数。
+    if (!turn.subagent) ++steps_used;
     // Parallel workers write to distinct slots. They never touch subscribers or shared totals.
     // 并发工作线程各自写入独立槽位，不访问订阅者或共享用量。
     const auto step = turn.steps.size() + 1;
@@ -159,6 +163,7 @@ AgentEvents AgentRuntime::Monitor::observe(const AgentEvents& callbacks, const A
     };
     events.subagent_finished = [this, &callbacks, &agent, &options](std::size_t id, std::size_t requests,
                                                                      std::size_t calls) {
+        steps_used += requests;
         flush_workers(options);
         const bool managed = agent.external_backend(id);
         // Only accepted external reports carry usage. Native tasks also count partial work.

@@ -126,7 +126,6 @@ std::string Agent::Execution::execute(std::string question) {
     auto turn = build_turn(question);
     ProjectContext project(turn, options);
     if (!child_id && !options.input_reads.empty()) read_inputs(turn);
-    bool retried_context = false;
     for (;;) {
         // Reserve the last request for an answer. Finish early if a whole batch repeated.
         // 最后一次请求留给模型作答。如果整批调用都是重复项，则提前收尾。
@@ -152,10 +151,11 @@ std::string Agent::Execution::execute(std::string question) {
             const bool recoverable = turn.messages.size() >= 4 || !turn.steps.empty();
             // A rejected request consumed its slot. Do not archive history for a retry we cannot send.
             // 被拒绝的请求已占用额度。若没有剩余额度重试，则不归档历史消息。
-            if (retried_context || !recoverable || !counts.remaining_steps()) throw;
-            retried_context = true;
+            if (turn.context_compacted || !recoverable || !counts.remaining_steps()) throw;
+            turn.context_compacted = true;
             // Compact older session exchanges and oversized step outputs once before retrying.
-            // 重试前执行一次上下文压缩：归档较早的会话问答并截断过大的步骤输出。
+            // 重试前执行一次上下文压缩：归档较早的会话问答并优先截断较早步骤的输出。
+            bool compacted_earlier = false;
             if (turn.messages.size() >= 4) {
                 const bool can_archive = !child_id && options.mode != TaskMode::Approve &&
                                          !(options.mode == TaskMode::Continue && session.paused() &&
@@ -172,12 +172,18 @@ std::string Agent::Execution::execute(std::string question) {
                 }
                 turn.summary = session.summary();
                 if (!options.semantic_summary) turn.summary.clear_semantic();
+                compacted_earlier = true;
             }
-            for (auto& step : turn.steps) {
-                for (auto& result : step.results) {
-                    if (result.output.size() <= 512) continue;
-                    result.output = truncate_utf8(clean_output(result.output), 512, "\n[context compacted]");
+            for (std::size_t i = 0; i < turn.steps.size(); ++i) {
+                const bool is_latest = i + 1 == turn.steps.size();
+                // Preserve a larger tail for the latest unread tool result when earlier context was compacted.
+                // 若较早上下文已完成压缩，为最新未读的工具结果保留更大的尾部窗口。
+                const std::size_t limit = (is_latest && compacted_earlier) ? 4096u : 512u;
+                for (auto& result : turn.steps[i].results) {
+                    if (result.output.size() <= limit) continue;
+                    result.output = truncate_utf8(clean_output(result.output), limit, "\n[context compacted]");
                     if (turn.forget_result) turn.forget_result(result.call_id);
+                    if (!is_latest) compacted_earlier = true;
                 }
             }
             if (events.progress)

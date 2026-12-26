@@ -386,6 +386,47 @@ void token_estimation_and_cache_features() {
         check(ctx.report().project_sources.size() == 2);
     }
 }
+
+void midturn_compaction_and_local_overflow() {
+    // Verify shrinking turn.messages while !turn.steps.empty() resets omitted offsets cleanly.
+    // 验证步骤非空期间压缩 turn.messages 会重置省略偏移量，不发生下溢或丢弃用户提问。
+    Turn turn;
+    turn.instructions = "Work.";
+    turn.messages = {{"user", "q0 " + std::string(1200, 'a')}, {"assistant", "a0"},
+                     {"user", "q1 " + std::string(1200, 'b')}, {"assistant", "a1"},
+                     {"user", "current question"}};
+    TurnBudget budget({.per_request = 128, .input = 100000, .output = 4096});
+    ContextWindow ctx;
+    static_cast<void>(ctx.encode(settings(), turn, 2000, budget, codec_for(Api::Responses),
+                                 {.context = 10000, .input = 8000}, openai_base));
+    budget.settle({500, 0, 20}, true);
+    append(turn, 100, "step output", Api::Responses);
+    static_cast<void>(ctx.encode(settings(), turn, 2000, budget, codec_for(Api::Responses),
+                                 {.context = 10000, .input = 8000}, openai_base));
+    budget.release_pending();
+    // Simulate agent.cpp compacting turn.messages and retrying the same step.
+    // 模拟 agent.cpp 压缩 turn.messages 后对同一步发起重试。
+    turn.messages.erase(turn.messages.begin(), turn.messages.end() - 1);
+    const auto retried = ctx.encode(settings(), turn, 2000, budget, codec_for(Api::Responses),
+                                    {.context = 10000, .input = 8000}, openai_base);
+    check(ctx.report().omitted == 0 && ctx.report().replayed == 0);
+    check(retried.find("current question") != std::string::npos);
+
+    // Local input-window overflow throws ContextLengthExceeded so agent recovery can run.
+    // 本地预估超过模型输入窗口时必须抛出 ContextLengthExceeded，以便代理层触发压缩恢复。
+    Turn huge = question();
+    huge.messages.back().content = std::string(4000, 'z');
+    TurnBudget tiny_budget({.per_request = 64, .input = 100000, .output = 4096});
+    ContextWindow tiny_ctx;
+    bool caught_context = false;
+    try {
+        static_cast<void>(tiny_ctx.encode(settings(), huge, 100000, tiny_budget, codec_for(Api::Responses),
+                                          {.context = 500, .input = 300}, openai_base));
+    } catch (const ContextLengthExceeded&) {
+        caught_context = true;
+    }
+    check(caught_context, "Expected ContextLengthExceeded on local window overflow");
+}
 } // namespace（匿名命名空间）
 
 int main() {
@@ -393,6 +434,7 @@ int main() {
     conservative_fallbacks();
     multimodal_budget();
     token_estimation_and_cache_features();
+    midturn_compaction_and_local_overflow();
     for (const auto api : {Api::Responses, Api::CompatibleResponses, Api::ChatCompletions, Api::Messages, Api::Gemini}) {
         projection(api, false);
         projection(api, true);
