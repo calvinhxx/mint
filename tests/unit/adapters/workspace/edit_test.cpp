@@ -343,6 +343,59 @@ int main() try {
     workspace.apply({"big.txt", std::nullopt, big_text}, yes);
     check(read_bytes(root / "big.txt") == big_text);
 
+    // Resilient edit matching recovers trailing-whitespace drift and uniform space-indentation drift,
+    // while still rejecting ambiguous blocks and tab-indented mismatches.
+    // 弹性编辑匹配可恢复行尾空白差异和统一空格缩进偏移，同时继续拒绝歧义块与制表符缩进失配。
+    const auto ws_drift = plan_edit(
+        {"drift.cpp", "    int a = 1;\n    int b = 2;\n", "    int a = 10;\n    int b = 20;\n"},
+        "void f() {\n    int a = 1;  \n    int b = 2;\t\n}\n");
+    check(ws_drift.contents == "void f() {\n    int a = 10;\n    int b = 20;\n}\n");
+
+    const auto indent_drift = plan_edit(
+        {"indent.cpp", "  if (ok) {\n    run();\n  }\n", "  if (ok) {\n    run_fast();\n  }\n"},
+        "void f() {\n      if (ok) {\n        run();\n      }\n}\n");
+    check(indent_drift.contents == "void f() {\n      if (ok) {\n        run_fast();\n      }\n}\n");
+    const auto crlf_drift = plan_edit({"indent.cpp", "a\n\nb", "c\n\nd"},
+                                      "  a\r\n\r\n  b\r\nend\r\n");
+    check(crlf_drift.contents == "  c\r\n\r\n  d\r\nend\r\n");
+    expect_error([] { plan_edit({"indent.cpp", "a\nb", "x\ny"}, "\ta\n\tb\n"); });
+    expect_error([] { plan_edit({"indent.cpp", "  \n", "x\n"}, "a\n\nb\n"); });
+    expect_error([] { plan_edit({"indent.cpp", "a\nb", "x\ny", true}, "  a\n  b\n"); });
+    expect_error([] {
+        const std::string padding(1024, ' ');
+        plan_edit({"indent.cpp", "a\nb", std::string(512, 'a') + std::string(1000, '\n')},
+                  padding + "a\n" + padding + "b\n");
+    });
+
+    // Ambiguous resilient match must still fail cleanly.
+    // 存在多处弹性匹配时必须明确报错，禁止猜测。
+    expect_error([] {
+        plan_edit({"dup.cpp", "  if (ok) {\n    run();\n  }\n", "  if (ok) {\n    stop();\n  }\n"},
+                  "void f() {\n    if (ok) {\n      run();\n    }\n    if (ok) {\n      run();\n    }\n}\n");
+    });
+
+    // Multi-hunk apply_edits also supports resilient matching per hunk.
+    // 多块 apply_edits 同样在每个 hunk 上支持弹性匹配。
+    const auto multi_resilient = plan_multi_edit(
+        {"multi_resilient.cpp",
+         {{"    alpha();\n", "    alpha_v2();\n"},
+          {"  if (ready) {\n    beta();\n  }\n", "  if (ready) {\n    beta_v2();\n  }\n"}}},
+        "void f() {\n    alpha();  \n      if (ready) {\n        beta();\n      }\n}\n");
+    check(multi_resilient.contents ==
+          "void f() {\n    alpha_v2();\n      if (ready) {\n        beta_v2();\n      }\n}\n");
+
+    // create_file supports up to 256 KiB / 4000 lines with a concise preview summary beyond 600 lines.
+    // create_file 支持最高 256 KiB / 4000 行，超过 600 行时预览折叠并保留完整文件内容。
+    std::string large_create;
+    for (int i = 0; i < 1500; ++i) large_create += "row-" + std::to_string(i) + "\n";
+    const auto large_plan = plan_edit({"large_new.txt", std::nullopt, large_create}, "");
+    check(large_plan.contents == large_create);
+    check(large_plan.preview.find("+... [900 additional lines in new file] ...") != std::string::npos);
+    workspace.apply({"large_new.txt", std::nullopt, large_create}, yes);
+    check(read_bytes(root / "large_new.txt") == large_create);
+    expect_error([] { plan_edit({"too_big.txt", std::nullopt, std::string(256 * 1024 + 1, 'a')}, ""); });
+    expect_error([] { plan_edit({"too_long.txt", std::nullopt, std::string(4001, '\n')}, ""); });
+
     // create_parents creates missing directories only after approval and integrates with checkpoints.
     // create_parents 仅在审批通过后创建缺失父目录，并与检查点兼容。
     expect_error([&] { workspace.apply({"nested/dir/declined.txt", std::nullopt, "no\n", false, true},

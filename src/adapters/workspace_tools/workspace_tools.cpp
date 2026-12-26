@@ -195,7 +195,7 @@ ToolRegistry make_tools(const Workspace& workspace, const WorkspaceApprovals& ap
             {.name = "create_file",
              .description = "Create a new UTF-8 file after approval. Never overwrite. "
                             "Optionally create missing parent directories inside the workspace.",
-             .parameters = {path, {"content", ParameterType::String, "File contents, up to 64 KiB and 800 lines."},
+             .parameters = {path, {"content", ParameterType::String, "File contents, up to 256 KiB and 4000 lines."},
                             {"create_parents", ParameterType::Boolean,
                              "Create missing parent directories inside the workspace. Null selects false.", false}},
              .target = ToolPath::Create},

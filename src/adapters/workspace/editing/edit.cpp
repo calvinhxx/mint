@@ -18,9 +18,141 @@ namespace fs = std::filesystem;
 namespace {
 
 constexpr std::size_t max_fragment = 64 * 1024;
+constexpr std::size_t max_create_fragment = 256 * 1024;
 constexpr std::size_t max_preview_lines = 800;
+constexpr std::size_t max_create_lines = 4000;
+constexpr std::size_t max_create_preview_lines = 600;
 constexpr std::size_t max_changed_lines = 1200;
 constexpr std::size_t max_replacements = 500;
+
+struct EditMatch {
+    std::size_t pos;
+    std::size_t length;
+    std::string replacement;
+};
+
+struct MatchLine {
+    std::string_view body;
+    std::ptrdiff_t indent = 0;
+};
+
+MatchLine match_line(std::string_view text, bool shift) {
+    const auto end = text.find_last_not_of(" \t");
+    if (end == text.npos) return {};
+    text = text.substr(0, end + 1);
+    if (!shift) return {text};
+    const auto indent = text.find_first_not_of(' ');
+    return {text.substr(indent), static_cast<std::ptrdiff_t>(indent)};
+}
+
+std::string reindent(std::string_view text, std::ptrdiff_t delta) {
+    if (!delta) return std::string(text);
+    std::string out;
+    while (!text.empty()) {
+        const auto nl = text.find('\n');
+        auto line = text.substr(0, nl == text.npos ? text.size() : nl + 1);
+        text.remove_prefix(line.size());
+        const auto first = line.find_first_not_of(' ');
+        if (line.find_first_not_of(" \t\r\n") != line.npos) {
+            const auto spaces = static_cast<std::ptrdiff_t>(first) + delta;
+            if (line[first] == '\t' || spaces < 0)
+                throw std::runtime_error("Cannot safely reindent this edit. Read the current file first.");
+            line.remove_prefix(first);
+            if (static_cast<std::size_t>(spaces) > max_fragment - out.size())
+                throw std::runtime_error("Reindented edit exceeds 64 KiB.");
+            out.append(static_cast<std::size_t>(spaces), ' ');
+        }
+        if (line.size() > max_fragment - out.size())
+            throw std::runtime_error("Reindented edit exceeds 64 KiB.");
+        out.append(line);
+    }
+    return out;
+}
+
+// Compare whole lines. Keep only one candidate window, even for files with millions of empty lines.
+// 按整行比较。即便原文件含有数百万个空行，也只保留一个候选窗口。
+std::optional<EditMatch> find_line_match(std::string_view original, std::string_view old_text,
+                                         std::string_view new_text, bool shift, const std::string& suffix) {
+    std::vector<MatchLine> pattern;
+    std::size_t nonblank = 0;
+    workspace_detail::Lines needle{old_text};
+    while (needle.next({})) {
+        const auto line = match_line(needle.text, shift);
+        if (!line.body.empty()) ++nonblank;
+        if (pattern.size() == max_preview_lines || (shift && line.body.starts_with('\t'))) return {};
+        pattern.push_back(line);
+    }
+    if (nonblank < (shift ? 2u : 1u)) return {};
+
+    // Relative indentation changes identify a uniform shift. The first nonblank has no predecessor.
+    // 相邻非空行的缩进差可识别统一缩进偏移。第一个非空行没有前驱。
+    const auto first = static_cast<std::size_t>(std::ranges::find_if(pattern, [](const auto& line) {
+        return !line.body.empty();
+    }) - pattern.begin());
+    std::vector<std::ptrdiff_t> offsets(pattern.size());
+    std::ptrdiff_t previous = 0;
+    for (std::size_t i = 0; i < pattern.size(); ++i) {
+        if (pattern[i].body.empty()) continue;
+        offsets[i] = pattern[i].indent - previous;
+        previous = pattern[i].indent;
+    }
+    const auto last_indent = previous;
+    // Reuse matching prefixes instead of rescanning repetitive lines for every possible start.
+    // 复用已匹配的前缀，避免在每个候选起点重新扫描重复行。
+    std::vector<std::size_t> prefix(pattern.size());
+    const auto advance = [&](std::size_t count, const MatchLine& line, std::ptrdiff_t offset) {
+        while (pattern[count].body != line.body || (count > first && offsets[count] != offset)) {
+            if (!count) return std::size_t{0};
+            count = prefix[count - 1];
+        }
+        return count + 1;
+    };
+    for (std::size_t i = 1; i < pattern.size(); ++i)
+        prefix[i] = advance(prefix[i - 1], pattern[i], offsets[i]);
+
+    std::vector<std::size_t> starts(pattern.size());
+    workspace_detail::Lines lines{original};
+    std::size_t count = 0;
+    std::optional<EditMatch> found;
+    std::ptrdiff_t delta = 0;
+    previous = 0;
+    while (!lines.remaining.empty()) {
+        const auto start = original.size() - lines.remaining.size();
+        starts[lines.number % starts.size()] = start;
+        lines.next({});
+        const auto line = match_line(lines.text, shift);
+        count = advance(count, line, line.body.empty() ? 0 : line.indent - previous);
+        if (!line.body.empty()) previous = line.indent;
+        if (count != pattern.size()) continue;
+        count = prefix.back();
+        const auto end = old_text.ends_with('\n') ? original.size() - lines.remaining.size()
+                                                 : start + lines.text.size();
+        if (old_text.ends_with('\n') && original[end - 1] != '\n') continue;
+        if (found) throw std::runtime_error("Ambiguous edit" + suffix + ". Include more surrounding text.");
+        const auto pos = starts[lines.number % starts.size()];
+        found = EditMatch{pos, end - pos, {}};
+        delta = previous - last_indent;
+    }
+    if (found) found->replacement = reindent(new_text, delta);
+    return found;
+}
+
+EditMatch match_edit(std::string_view original, std::string_view old_text, std::string_view new_text,
+                     const std::string& suffix = {}) {
+    if (const auto pos = original.find(old_text); pos != original.npos) {
+        if (!original.empty() && original.find(old_text, pos + 1) != original.npos)
+            throw std::runtime_error("Ambiguous edit" + suffix + ". Include more surrounding text.");
+        return {pos, old_text.size(), std::string(new_text)};
+    }
+    for (bool shift : {false, true}) {
+        if (auto match = find_line_match(original, old_text, new_text, shift, suffix)) {
+            if (original.substr(match->pos, match->length) == match->replacement)
+                throw std::runtime_error("Edit" + suffix + " would make no change.");
+            return std::move(*match);
+        }
+    }
+    throw std::runtime_error("Text not found" + suffix + ". Read the current file first.");
+}
 
 bool validate_line_endings(std::string_view source) {
     const bool crlf = source.find('\r') != source.npos;
@@ -75,15 +207,21 @@ std::size_t count_changed_lines(std::string_view preview) {
     return changed;
 }
 
-void append_lines(std::string& diff, std::string_view text, char marker) {
+void append_lines(std::string& diff, std::string_view text, char marker,
+                  std::size_t limit = std::string_view::npos) {
     while (!text.empty()) {
+        if (!limit) {
+            diff += "+... [" + std::to_string(line_count(text)) + " additional lines in new file] ...\n";
+            return;
+        }
         const auto end = text.find('\n');
+        --limit;
         diff += marker;
         diff += text.substr(0, end);
         diff += '\n';
         if (end == text.npos) {
             diff += "\\ No newline at end of file\n";
-            break;
+            return;
         }
         text.remove_prefix(end + 1);
     }
@@ -168,8 +306,12 @@ std::vector<fs::path> create_missing_parents(const fs::path& root, const fs::pat
 
 EditPlan plan_edit(const EditRequest& request, std::string_view original) {
     const bool create = !request.old_text;
-    if (request.new_text.size() > max_fragment || request.old_text.value_or("").size() > max_fragment)
+    if (create) {
+        if (request.new_text.size() > max_create_fragment)
+            throw std::runtime_error("Use create_file with at most 256 KiB.");
+    } else if (request.new_text.size() > max_fragment || request.old_text->size() > max_fragment) {
         throw std::runtime_error("Use an edit of at most 64 KiB per fragment.");
+    }
     if (create && !original.empty()) throw std::runtime_error("File already exists");
     if (!is_text(request.path) || request.path.find_first_of("\t\r\n") != request.path.npos ||
         !is_text(original) || !is_text(request.new_text) || !is_text(request.old_text.value_or("")))
@@ -261,28 +403,30 @@ EditPlan plan_edit(const EditRequest& request, std::string_view original) {
         return plan;
     }
 
-    const auto pos = original.find(old_text);
-    if (pos == original.npos) throw std::runtime_error("Text not found. Read the current file first.");
-    if (!original.empty() && original.find(old_text, pos + 1) != original.npos)
-        throw std::runtime_error("Ambiguous edit. Include more surrounding text.");
+    const auto [pos, match_len, replacement] = match_edit(original, old_text, new_text);
 
     // Preview whole affected lines, including unchanged text on either side of the match.
     // 预览完整受影响行，保留匹配文本两侧未改动的内容。
-    const auto [start, end] = affected_span(original, pos, old_text, new_text);
+    const auto matched_old = original.substr(pos, match_len);
+    const auto [start, end] = affected_span(original, pos, matched_old, replacement);
     const auto before = original.substr(start, end - start);
-    const auto after_size = before.size() - old_text.size() + new_text.size();
-    if (before.size() > max_fragment || after_size > max_fragment)
+    const auto after_size = before.size() - match_len + replacement.size();
+    if (!create && (before.size() > max_fragment || after_size > max_fragment))
         throw std::runtime_error("Preview too large. Request a smaller change.");
 
     EditPlan plan;
     plan.contents = original;
-    plan.contents.replace(pos, old_text.size(), new_text);
+    plan.contents.replace(pos, match_len, replacement);
     const auto after = std::string_view(plan.contents).substr(start, after_size);
     const auto line = 1 + line_count(original.substr(0, start));
     const auto lines_before = line_count(before);
     const auto lines_after = line_count(after);
-    if (lines_before > max_preview_lines || lines_after > max_preview_lines)
+    if (create) {
+        if (lines_after > max_create_lines)
+            throw std::runtime_error("New file exceeds 4000 lines.");
+    } else if (lines_before > max_preview_lines || lines_after > max_preview_lines) {
         throw std::runtime_error("Preview exceeds 800 lines. Request a smaller change.");
+    }
     if (unsafe_display(request.path) || unsafe_display(before) || unsafe_display(after))
         throw std::runtime_error("Control characters prevent a reliable preview.");
     plan.preview = "--- " + (create ? std::string("/dev/null") : "a/" + request.path) +
@@ -290,7 +434,7 @@ EditPlan plan_edit(const EditRequest& request, std::string_view original) {
                    "," + std::to_string(lines_before) + " +" + std::to_string(lines_after ? line : line - 1) +
                    "," + std::to_string(lines_after) + (crlf ? " @@ CRLF\n" : " @@\n");
     append_lines(plan.preview, before, '-');
-    append_lines(plan.preview, after, '+');
+    append_lines(plan.preview, after, '+', create ? max_create_preview_lines : std::string_view::npos);
     return plan;
 }
 
@@ -338,14 +482,11 @@ EditPlan plan_multi_edit(const MultiEditRequest& request, std::string_view origi
             current = std::move(rebuilt);
             total_replacements += matches;
         } else {
-            const auto pos = current.find(old_text);
-            if (pos == current.npos)
-                throw std::runtime_error("Text not found in edit hunk " + idx + ". Read the current file first.");
-            if (current.find(old_text, pos + 1) != current.npos)
-                throw std::runtime_error("Ambiguous match in edit hunk " + idx + ". Include more surrounding text.");
+            const auto [pos, match_len, replacement] =
+                match_edit(current, old_text, new_text, " in hunk " + idx);
             if (total_replacements + 1 > max_replacements)
                 throw std::runtime_error("Too many replacements across edits (maximum 500).");
-            current.replace(pos, old_text.size(), new_text);
+            current.replace(pos, match_len, replacement);
             ++total_replacements;
         }
     }
