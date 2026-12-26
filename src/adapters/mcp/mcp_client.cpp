@@ -31,6 +31,48 @@ std::string format_approval_preview(const std::string& original_name, const Tool
     return truncate_utf8(clean_output(out), 160);
 }
 
+std::string format_resources_list(const Json& res, std::size_t max_bytes) {
+    if (!res.contains("resources") || !res["resources"].is_array())
+        throw std::runtime_error("MCP resources/list response is missing resources array.");
+    std::string out;
+    for (const auto& item : res["resources"]) {
+        if (!item.is_object() || !item.contains("uri") || !item["uri"].is_string()) continue;
+        out += clean_output(item["uri"].get_ref<const std::string&>());
+        if (item.contains("name") && item["name"].is_string() && !item["name"].get_ref<const std::string&>().empty())
+            out += "  " + clean_output(item["name"].get_ref<const std::string&>());
+        if (item.contains("mimeType") && item["mimeType"].is_string() &&
+            !item["mimeType"].get_ref<const std::string&>().empty())
+            out += "  [" + clean_output(item["mimeType"].get_ref<const std::string&>()) + "]";
+        if (item.contains("description") && item["description"].is_string() &&
+            !item["description"].get_ref<const std::string&>().empty())
+            out += "  " + clean_output(item["description"].get_ref<const std::string&>());
+        out.push_back('\n');
+    }
+    if (res.contains("nextCursor") && res["nextCursor"].is_string() &&
+        !res["nextCursor"].get_ref<const std::string&>().empty()) {
+        out.insert(0, "nextCursor: " + clean_output(res["nextCursor"].get_ref<const std::string&>()) + "\n");
+    }
+    return truncate_utf8(out.empty() ? "No MCP resources available.\n" : out, max_bytes, "\n[output truncated]");
+}
+
+std::string format_resource_contents(const Json& res, std::size_t max_bytes) {
+    if (!res.contains("contents") || !res["contents"].is_array())
+        throw std::runtime_error("MCP resources/read response is missing contents array.");
+    std::string out;
+    for (const auto& item : res["contents"]) {
+        if (!item.is_object()) continue;
+        if (!out.empty() && !out.ends_with('\n')) out.push_back('\n');
+        if (item.contains("text") && item["text"].is_string()) {
+            out += item["text"].get_ref<const std::string&>();
+        } else if (item.contains("blob") && item["blob"].is_string()) {
+            out += "[binary resource blob: " +
+                   std::to_string(item["blob"].get_ref<const std::string&>().size()) + " base64 bytes]";
+        }
+    }
+    if (out.empty()) return "(empty resource)\n";
+    return truncate_utf8(clean_output(out), max_bytes, "\n[output truncated]");
+}
+
 } // namespace（匿名命名空间）
 
 bool valid_mcp_tool_name(std::string_view name) noexcept {
@@ -42,16 +84,20 @@ std::vector<std::string> split_mcp_command(std::string_view command_line) {
 }
 
 struct McpClient::Impl {
+    enum class EntryKind { Tool, ListResources, ReadResource };
+
     struct RegisteredTool {
         std::string original_name;
         ToolSpec spec;
+        EntryKind kind = EntryKind::Tool;
     };
 
     explicit Impl(const McpServerConfig& config)
-        : channel(config), approve_tool(config.approve_tool) {}
+        : channel(config), approve_tool(config.approve_tool), max_output_bytes(config.max_output_bytes) {}
 
     mcp_detail::Channel channel;
     std::function<bool(std::string_view tool, std::string_view preview)> approve_tool;
+    std::size_t max_output_bytes = 16 * 1024;
     std::vector<RegisteredTool> tools;
 };
 
@@ -84,17 +130,25 @@ std::shared_ptr<McpClient> McpClient::connect(const McpServerConfig& config,
     auto impl = std::make_shared<Impl>(config);
     try {
         check_cancelled(cancelled);
-        static_cast<void>(impl->channel.request(
+        const auto init_result = impl->channel.request(
             "initialize",
             {{"protocolVersion", "2025-03-26"},
              {"capabilities", Json::object()},
              {"clientInfo", {{"name", "mint"}, {"version", "0.1"}}}},
-            cancelled));
+            cancelled);
         impl->channel.notify("notifications/initialized", Json::object(), cancelled);
 
+        const auto capabilities = init_result.find("capabilities");
+        const auto supports = [&](const char* name) {
+            return capabilities != init_result.end() && capabilities->contains(name) && (*capabilities)[name].is_object();
+        };
+        const bool resources = wildcard && supports("resources");
+        // A resource-only server need not implement tools/list. Legacy servers may omit capabilities.
+        // 仅提供资源的服务器无须实现 tools/list。兼容省略能力声明的旧服务器。
+        const bool list_tools = !resources || supports("tools");
         std::map<std::string, Json> discovered;
         std::string cursor;
-        for (std::size_t page = 0; page < max_list_pages; ++page) {
+        for (std::size_t page = 0; list_tools && page < max_list_pages; ++page) {
             Json params = Json::object();
             if (!cursor.empty()) params["cursor"] = cursor;
             const auto listed = impl->channel.request("tools/list", params, cancelled);
@@ -126,6 +180,37 @@ std::shared_ptr<McpClient> McpClient::connect(const McpServerConfig& config,
             for (const auto& [name, tool] : discovered) {
                 impl->tools.push_back({name, mcp_detail::translate_tool_spec(name, tool, config.server_name, true)});
             }
+            if (resources) {
+                const std::string prefix = config.server_name.empty() ? "mcp_" : "mcp_" + config.server_name + "_";
+                if (!discovered.contains("list_resources")) {
+                    impl->tools.push_back({
+                        "list_resources",
+                        {.name = prefix + "list_resources",
+                         .description = "[MCP read-only] List resources exposed by this MCP server.",
+                         .parameters = {{"cursor", ParameterType::String,
+                                         "Optional pagination cursor, or empty string.", std::string{}}},
+                         .reusable = false,
+                         .access = ToolAccess::ReadOnly,
+                         .parallel = false,
+                         .delegatable = false},
+                        Impl::EntryKind::ListResources,
+                    });
+                }
+                if (!discovered.contains("read_resource")) {
+                    impl->tools.push_back({
+                        "read_resource",
+                        {.name = prefix + "read_resource",
+                         .description = "[MCP read-only] Read one MCP resource by URI.",
+                         .parameters = {{"uri", ParameterType::String,
+                                         "Resource URI returned by list_resources."}},
+                         .reusable = false,
+                         .access = ToolAccess::ReadOnly,
+                         .parallel = false,
+                         .delegatable = false},
+                        Impl::EntryKind::ReadResource,
+                    });
+                }
+            }
         } else {
             for (const auto& name : config.allowed_tools) {
                 const auto it = discovered.find(name);
@@ -150,10 +235,22 @@ std::vector<std::string> McpClient::register_tools(ToolRegistry& registry) const
         if (entry.spec.access == ToolAccess::ReadOnly) {
             registry.add_cancellable(
                 entry.spec,
-                [weak, original = entry.original_name](const ToolArguments& args, const std::function<bool()>& cancelled) {
+                [weak, kind = entry.kind, original = entry.original_name](
+                    const ToolArguments& args, const std::function<bool()>& cancelled) {
                     const auto locked = weak.lock();
                     if (!locked) throw std::runtime_error("MCP server connection is closed.");
-                    return locked->channel.call(original, args, cancelled);
+                    if (kind == Impl::EntryKind::Tool) return locked->channel.call(original, args, cancelled);
+                    if (kind == Impl::EntryKind::ReadResource) {
+                        const auto& uri = std::get<std::string>(args.at("uri"));
+                        if (uri.empty() || unsafe_display(uri)) throw std::runtime_error("Invalid MCP resource URI.");
+                        const auto res = locked->channel.request("resources/read", {{"uri", uri}}, cancelled);
+                        return format_resource_contents(res, locked->max_output_bytes);
+                    }
+                    Json params = Json::object();
+                    const auto& cursor = std::get<std::string>(args.at("cursor"));
+                    if (!cursor.empty()) params["cursor"] = cursor;
+                    const auto res = locked->channel.request("resources/list", params, cancelled);
+                    return format_resources_list(res, locked->max_output_bytes);
                 });
         } else {
             // Require explicit approval before invoking any MCP tool not marked readOnlyHint=true.

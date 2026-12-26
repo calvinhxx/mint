@@ -26,18 +26,21 @@ std::string extract_id(std::string_view line) {
     return out;
 }
 
-int run_mock_mcp_server() {
+int run_mock_mcp_server(bool with_resources, bool resources_only = false) {
     std::string line;
     while (std::getline(std::cin, line)) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
         const auto id = extract_id(line);
         if (id.empty()) continue;
         if (line.find("\"method\":\"initialize\"") != line.npos) {
+            const std::string caps = resources_only ? R"({"resources":{}})" :
+                                     with_resources ? R"({"tools":{},"resources":{}})" : "{}";
             std::cout << "{\"jsonrpc\":\"2.0\",\"id\":" << id
-                      << ",\"result\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{},"
-                         "\"serverInfo\":{\"name\":\"mock\",\"version\":\"1.0\"}}}\n"
+                      << ",\"result\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":" << caps
+                      << ",\"serverInfo\":{\"name\":\"mock\",\"version\":\"1.0\"}}}\n"
                       << std::flush;
         } else if (line.find("\"method\":\"tools/list\"") != line.npos) {
+            if (resources_only) return 2;
             std::cout << "{\"jsonrpc\":\"2.0\",\"id\":" << id << ",\"result\":{\"tools\":["
                       << "{\"name\":\"read_ref\",\"description\":\"Read item\","
                          "\"annotations\":{\"readOnlyHint\":true},"
@@ -67,6 +70,16 @@ int run_mock_mcp_server() {
             std::cout << "{\"jsonrpc\":\"2.0\",\"id\":" << id
                       << ",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"called\"}]}}\n"
                       << std::flush;
+        } else if (line.find("\"method\":\"resources/list\"") != line.npos) {
+            std::cout << "{\"jsonrpc\":\"2.0\",\"id\":" << id
+                      << ",\"result\":{\"resources\":[{\"uri\":\"file:///guide.md\",\"name\":\"Guide\","
+                         "\"mimeType\":\"text/markdown\",\"description\":\"Docs\"}]}}\n"
+                      << std::flush;
+        } else if (line.find("\"method\":\"resources/read\"") != line.npos) {
+            std::cout << "{\"jsonrpc\":\"2.0\",\"id\":" << id
+                      << ",\"result\":{\"contents\":[{\"uri\":\"file:///guide.md\","
+                         "\"mimeType\":\"text/markdown\",\"text\":\"Hello MCP resource\"}]}}\n"
+                      << std::flush;
         }
     }
     return 0;
@@ -88,7 +101,11 @@ const mint::Parameter* find_param(const mint::ToolSpec& spec, std::string_view n
 
 int main(int argc, char** argv) {
     if (argc > 1 && std::string_view(argv[1]) == "--mock-mcp-server")
-        return run_mock_mcp_server();
+        return run_mock_mcp_server(false);
+    if (argc > 1 && std::string_view(argv[1]) == "--mock-mcp-resources")
+        return run_mock_mcp_server(true);
+    if (argc > 1 && std::string_view(argv[1]) == "--mock-resources-only")
+        return run_mock_mcp_server(true, true);
 
     check(mint::split_mcp_command("python3 server.py") == std::vector<std::string>({"python3", "server.py"}),
            "Simple command split failed");
@@ -248,6 +265,30 @@ int main(int argc, char** argv) {
         check(!read_res.failed && read_res.output == "called");
         const auto del_res = registry.execute({"e2", "mcp_delete_item", {}});
         check(del_res.failed && del_res.output.find("approval handler") != std::string::npos);
+        client->close();
+    }
+
+    // Wildcard servers advertising capabilities.resources register read-only list/read resource tools.
+    // 启用通配符且服务端声明 capabilities.resources 时，自动注册只读资源列举与读取工具。
+    for (const bool only : {false, true}) {
+        mint::McpServerConfig cfg;
+        cfg.server_name = "docs";
+        cfg.command = {self, only ? "--mock-resources-only" : "--mock-mcp-resources"};
+        cfg.allowed_tools = {"*"};
+        auto client = mint::McpClient::connect(cfg);
+        mint::ToolRegistry registry;
+        const auto names = client->register_tools(registry);
+        check(names.size() == (only ? 2u : 5u), "Expected resources and any advertised tools");
+        const auto specs = registry.describe();
+        const auto* list_spec = find_spec(specs, "mcp_docs_list_resources");
+        const auto* read_spec = find_spec(specs, "mcp_docs_read_resource");
+        check(list_spec && list_spec->access == mint::ToolAccess::ReadOnly && !list_spec->delegatable);
+        check(read_spec && read_spec->access == mint::ToolAccess::ReadOnly && !read_spec->delegatable);
+        const auto list_res = registry.execute({"mr1", "mcp_docs_list_resources", {}});
+        check(!list_res.failed && list_res.output.find("file:///guide.md") != std::string::npos, list_res.output);
+        const auto read_res = registry.execute(
+            {"mr2", "mcp_docs_read_resource", {{"uri", std::string("file:///guide.md")}}});
+        check(!read_res.failed && read_res.output.find("Hello MCP resource") != std::string::npos, read_res.output);
         client->close();
     }
 #endif
