@@ -32,7 +32,7 @@ mint                             # 进入交互模式
 mint "这个项目从哪里启动？"      # 单次提问
 ```
 
-如果启动 Mint 的终端同时设置了 `OPENAI_API_KEY` 和 `GEMINI_API_KEY`，输入 `/providers` 检查识别结果，`/model` 依次选择服务商、模型和该模型可用的推理强度。按 Esc 取消会保留原来的模型和对话。`/model google:` 直接浏览 Gemini。切换服务商会开启空白对话，想保留原来的内容请先 `/save work`。更多选项见 [服务与模型配置](docs/providers.md)。
+如果启动 Mint 的终端同时设置了 `OPENAI_API_KEY` 和 `GEMINI_API_KEY`，输入 `/providers` 检查识别结果，`/model` 依次选择服务商、模型和该模型可用的推理强度。按 Esc 取消会保留原来的模型和对话。`/model google:` 直接浏览 Gemini。默认切换服务商会开启空白对话，想保留原来的内容可先 `/save work`，或直接使用 `/model --keep-chat [PROVIDER:MODEL]` 将当前对话历史带入新服务商。新会话默认匿名，`--durable` 模式会自动分配新的会话 ID 并保存保留的历史。更多选项见 [服务与模型配置](docs/providers.md)。
 
 Windows 用户环境变量刚设置好，已打开的终端可能还没继承。看到 Mint 的提示后，在 `mint>` 输入 `/connect openai env` 或 `/connect google env`，再用 `/model` 选模型。密钥只在本次运行中用于对应的官方端点。无需重新粘贴密钥。
 

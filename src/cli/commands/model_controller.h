@@ -20,16 +20,18 @@ class ModelController {
 public:
     ModelController(AgentRuntime& runtime, ModelService& registry, ModelOptions options, const WorkspaceHost& host);
 
+    enum class SwitchResult { Unchanged, FreshChat, KeptChat };
+
     void load_preferences();
     std::string current_provider() const;
-    // A true result signals that the provider changed and a fresh chat is active.
-    // 返回真值表示服务商已切换且已进入新会话。
-    bool model_command(std::string_view argument, bool from_picker = false);
+    // Signal whether the provider changed into a fresh chat or carried history across providers.
+    // 返回结果表示服务商未变更、切换为新会话，还是跨服务商保留了当前对话历史。
+    SwitchResult model_command(std::string_view argument, bool from_picker = false);
     void set_initial_effort(ReasoningEffort effort);
     void reasoning_command(std::string_view argument);
     ReasoningEffort effort() const noexcept { return effort_; }
     std::string model_label() const;
-    bool models_command(std::string_view argument);
+    SwitchResult models_command(std::string_view argument);
     void providers_command(std::string_view argument, bool setup);
     void set_keychain_provider(std::string_view provider, bool enabled) {
         registry_.set_keychain_provider(provider, enabled);

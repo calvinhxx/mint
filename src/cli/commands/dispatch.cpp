@@ -33,10 +33,20 @@ Conversation::CommandEffect Conversation::dispatch_command(std::string_view comm
     case CommandId::Model:
     case CommandId::Models: {
         const bool was_planning = planning();
-        const bool switched = entry->id == CommandId::Model ? models_->model_command(argument)
+        const auto switched = entry->id == CommandId::Model ? models_->model_command(argument)
                                                             : models_->models_command(argument);
-        if (!switched) return CommandEffect::Next;
+        if (switched == ModelController::SwitchResult::Unchanged) return CommandEffect::Next;
         plan_only_ = was_planning;
+        if (switched == ModelController::SwitchResult::KeptChat) {
+            reset_session_views();
+            if (durable_) {
+                runtime_.save(automatic_session_name());
+                print(stderr, "Durable session  " + runtime_.state().name + "\n");
+            } else {
+                print(stderr, "Autosave off. Use /save NAME to persist this chat.\n");
+            }
+            return CommandEffect::Next;
+        }
         if (durable_) open(automatic_session_name(), true);
         else {
             reset_session_views();

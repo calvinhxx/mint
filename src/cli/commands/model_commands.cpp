@@ -196,18 +196,18 @@ std::shared_ptr<const ModelCatalog> ModelController::load_catalog(const std::str
     return cache.data;
 }
 
-bool ModelController::models_command(std::string_view argument) {
+ModelController::SwitchResult ModelController::models_command(std::string_view argument) {
     if (argument == "favorites" || argument == "recent") {
         const auto favorites = argument == "favorites";
         const auto choices = favorites ? favorite_models_ : recent_models_;
         if (choices.empty()) {
             print(stderr, favorites ? "Use /models favorite or add PROVIDER:MODEL entries to favorite_models in config.json.\n"
                                     : "No recent model selections.\n");
-            return false;
+            return SwitchResult::Unchanged;
         }
         const auto index = console::choose_menu(favorites ? "Favorite" : "Recent", choices, 0,
                                                "New provider starts a fresh chat");
-        return index ? model_command(choices[*index], true) : false;
+        return index ? model_command(choices[*index], true) : SwitchResult::Unchanged;
     }
     const auto providers = registry_.providers(models_.primary);
     const auto current = active_provider(providers, models_.primary);
@@ -220,13 +220,13 @@ bool ModelController::models_command(std::string_view argument) {
             print(stderr, "Saved default " + current + ":" + id +
                           ". Future launches use it unless overridden by flags or the environment.\n");
         else print(stderr, (argument == "favorite" ? "Favorited " : "Unfavorited ") + current + ":" + id + ".\n");
-        return false;
+        return SwitchResult::Unchanged;
     }
     if (argument.empty()) {
         if (!current.empty()) print(stderr, "Provider  " + current + "\n");
         print(stderr, format_models(runtime_.models().routes()) +
                       "Use /model to pick, /providers to check configuration or /models list [PROVIDER] for a catalog.\n");
-        return false;
+        return SwitchResult::Unchanged;
     }
     const auto [action, name] = split_command(argument);
     if (action != "list" && action != "refresh")
@@ -235,16 +235,21 @@ bool ModelController::models_command(std::string_view argument) {
         throw std::runtime_error("Unknown provider. Use /providers to see available providers.");
     if (const auto catalog = load_catalog(name.empty() ? current : std::string(name), action == "refresh"))
         print(stderr, format_catalog(*catalog));
-    return false;
+    return SwitchResult::Unchanged;
 }
 
-bool ModelController::model_command(std::string_view argument, bool from_picker) {
+ModelController::SwitchResult ModelController::model_command(std::string_view argument, bool from_picker) {
+    bool keep_chat = false;
+    if (const auto [first, rest] = split_command(argument); first == "--keep-chat") {
+        keep_chat = true;
+        argument = rest;
+    }
     const auto providers = registry_.providers(models_.primary);
     const auto active = active_provider(providers, models_.primary);
     std::string provider = active;
     const auto unchanged = [] {
         print(stderr, "Model unchanged.\n");
-        return false;
+        return SwitchResult::Unchanged;
     };
     std::optional<std::string> selection;
     if (argument.empty()) {
@@ -264,12 +269,12 @@ bool ModelController::model_command(std::string_view argument, bool from_picker)
     const auto selected_provider = std::ranges::find(providers, provider, &ProviderStatus::name);
     if (argument.empty() && selected_provider != providers.end() && selected_provider->user_key_available) {
         print(stderr, selected_provider->issue + "\n");
-        return false;
+        return SwitchResult::Unchanged;
     }
     const bool switching = provider != active;
     const auto& current = runtime_.models().primary().model;
     const auto catalog = argument.empty() ? load_catalog(provider, false) : catalogs_[provider].data;
-    if (switching && argument.empty())
+    if (switching && argument.empty() && !keep_chat)
         print(stderr, "Selecting a " + provider + " model starts a fresh chat. No previous messages are shared.\n");
     auto name = argument.empty() ? pick_model(catalog.get(), switching ? std::string{} : current) : std::string(argument);
     const bool same = !switching && name == current;
@@ -299,7 +304,8 @@ bool ModelController::model_command(std::string_view argument, bool from_picker)
     if (switching) {
         if (!host_.sessions.new_session_store) throw std::runtime_error("Provider switching is unavailable on this host.");
         auto storage = host_.sessions.new_session_store(router.session_scope());
-        runtime_.start_provider_chat(std::move(router), std::move(storage));
+        if (keep_chat) runtime_.switch_provider_preserving_chat(std::move(router), std::move(storage));
+        else runtime_.start_provider_chat(std::move(router), std::move(storage));
     } else {
         runtime_.replace_models(std::move(router));
     }
@@ -315,14 +321,17 @@ bool ModelController::model_command(std::string_view argument, bool from_picker)
         }
     }
     if (switching) {
-        print(stderr, "Provider switched to " + provider + ". Fresh chat.\n");
+        print(stderr, keep_chat ? "Provider switched to " + provider +
+                                      ". Chat history kept.\n"
+                                : "Provider switched to " + provider + ". Fresh chat.\n");
     } else {
         print(stderr, same ? "Model settings refreshed.\n" : "Model switched. Chat kept.\n");
     }
     print(stderr, format_models(runtime_.models().routes()));
     report_effort();
     if (runtime_.models().primary().fixed_price) print(stderr, fixed_price_notice);
-    return switching;
+    if (!switching) return SwitchResult::Unchanged;
+    return keep_chat ? SwitchResult::KeptChat : SwitchResult::FreshChat;
 }
 
 void ModelController::doctor_command(std::string_view argument) {

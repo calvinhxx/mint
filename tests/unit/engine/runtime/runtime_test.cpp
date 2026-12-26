@@ -543,6 +543,29 @@ void tool_started_access() {
     check(seen[2] == std::pair<std::string, ToolAccess>{"run_cmd", ToolAccess::Execute});
     check(seen[3] == std::pair<std::string, ToolAccess>{"unknown", ToolAccess::ReadOnly});
 }
+
+void switch_provider_keeps_chat() {
+    auto storage = std::make_unique<MemoryStore>();
+    AgentRuntime runtime({}, models(), {}, std::move(storage));
+    runtime.open("work", true);
+    check(runtime.ask("first question").answered(), "Initial turn failed");
+    check(runtime.state().name == "work" && runtime.state().session.history().size() == 2);
+
+    auto second_storage = std::make_unique<MemoryStore>();
+    runtime.switch_provider_preserving_chat(
+        ModelRouter(std::make_unique<LocalProvider>("other-model", "other-protocol", "https://other.invalid"),
+                    nullptr, {}, 8192),
+        std::move(second_storage));
+    // History survives while the runtime detaches from the old endpoint's named session.
+    // 对话历史得以保留，同时运行时与旧端点的命名会话解绑。
+    check(runtime.state().name.empty() && runtime.state().revision == 0, "Expected detached anonymous session");
+    check(runtime.state().session.history().size() == 2 &&
+          runtime.state().session.history().front().content == "first question",
+          "History lost on switch_provider_preserving_chat");
+    check(runtime.models().primary().model == "other-model", "New model not active");
+    check(runtime.ask("second question").answered(), "Follow-up turn on new provider failed");
+    check(runtime.state().session.history().size() == 4, "Expected combined history across providers");
+}
 } // namespace（匿名命名空间）
 
 int main() {
@@ -560,4 +583,5 @@ int main() {
     rewind_turns();
     recover_guided_turn();
     tool_started_access();
+    switch_provider_keeps_chat();
 }

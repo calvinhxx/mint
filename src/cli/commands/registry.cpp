@@ -14,6 +14,7 @@ std::span<const SlashCommand> slash_commands() {
             {CommandId::Permissions, "/permissions mode", "Set approval mode (ask|auto-edit|rules|yolo)", "MODE", true},
             {CommandId::Config, "/config", "Show effective configuration and sources offline"},
             {CommandId::Model, "/model", "Pick provider, model and reasoning effort (←/→ toggles snapshots)"},
+            {CommandId::Model, "/model --keep-chat", "Switch provider while keeping current chat history in memory", "[PROVIDER:MODEL]"},
             {CommandId::Providers, "/providers", "Check available provider settings offline"},
             {CommandId::Connect, "/connect", "Show offline provider setup (never enter a key here)"},
             {CommandId::Disconnect, "/disconnect", "Remove a stored provider key from the system credential store", "PROVIDER keychain"},

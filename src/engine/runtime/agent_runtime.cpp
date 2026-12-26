@@ -44,18 +44,35 @@ void AgentRuntime::replace_models(ModelRouter models) {
 }
 
 void AgentRuntime::start_provider_chat(ModelRouter models, std::unique_ptr<SessionRepository> storage) {
+    change_provider(std::move(models), std::move(storage), false);
+}
+
+void AgentRuntime::switch_provider_preserving_chat(ModelRouter models, std::unique_ptr<SessionRepository> storage) {
+    change_provider(std::move(models), std::move(storage), true);
+}
+
+void AgentRuntime::change_provider(ModelRouter models, std::unique_ptr<SessionRepository> storage, bool keep_chat) {
     const RuntimeOperation operation(busy_);
     if (!storage || bool(models.child()) != bool(models_.child()) ||
         bool(models.second_child()) != bool(models_.second_child()))
         throw std::invalid_argument("Provider changes require a session store and unchanged worker slots.");
     if (state_.requires_resume || state_.undo || state_.has_interrupted_edits())
         throw std::runtime_error("Resolve the active session before changing providers.");
-    if (has_unsaved_conversation())
+    if (!keep_chat && has_unsaved_conversation())
         throw std::runtime_error("Changing providers starts a fresh chat. Use /save NAME or /new first.");
     if (!state_.name.empty()) repository().check_current(state_);
     models.preflight();
-    if (checkpoints_) checkpoints_->clear();
-    reset_conversation({});
+
+    // Carry the chat only on explicit request. Persisted identity and pending actions belong to the old route.
+    // 仅按明确请求携带对话。磁盘会话标识和待执行动作仍属于原服务商。
+    ConversationState next;
+    if (keep_chat) {
+        next.session = std::move(state_.session);
+        next.session.discard_pause();
+    } else if (checkpoints_) {
+        checkpoints_->clear();
+    }
+    reset_conversation(std::move(next));
     storage_ = std::move(storage);
     models_ = std::move(models);
 }

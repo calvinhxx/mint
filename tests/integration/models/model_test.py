@@ -310,6 +310,24 @@ def multiple_providers(mint, root, server, base):
         send_line(master, "/exit")
         assert process.wait(timeout=5) == 0
 
+    # A carried durable conversation needs a new endpoint-scoped session before the next question.
+    # 跨服务商保留的持久对话必须在下次提问前获得新端点的独立会话。
+    with terminal() as (master, slave), terminal_process(
+            [mint, "--durable", "--session", "carry"], root, env, slave) as process:
+        read_until(master)
+        send("/stream off")
+        server.replies.append(answer("first response"))
+        assert "first response" in send("first question")
+        switched = send("/model --keep-chat google:shared")
+        assert "Chat history kept" in switched and "Durable session  auto-" in switched, switched
+        assert "first response" in send("/history")
+        server.replies.append(gemini_reply({"text": "second response"}))
+        assert "second response" in send("second question")
+        assert "first question" in json.dumps(server.calls[-1][2]["contents"])
+        assert "different API endpoint" in send("/resume carry")
+        send_line(master, "/exit")
+        assert process.wait(timeout=5) == 0
+
 
 def model_preferences(mint, root):
     home = root / "preferences"

@@ -118,7 +118,8 @@ Run `/providers` to see local configuration, each cached model count and the las
 | --- | --- |
 | `/model` | Choose a configured provider, favorite or recent model. With one provider and no configured favorites, open its model picker directly. |
 | `/model google:` | Open only the Gemini catalog. Choosing a provider alone leaves the active route unchanged. |
-| `/model google:gemini-3.1-flash-lite` | Select a specific provider and model offline. Changing providers requires a fresh chat. |
+| `/model google:gemini-3.1-flash-lite` | Select a specific provider and model offline. Changing providers starts a fresh chat by default. |
+| `/model --keep-chat [PROVIDER:MODEL]` | Switch providers while carrying the current in-memory chat history, summary, and plan into a separate session. Durable mode assigns a new session ID automatically. |
 | `/model NAME` | Select an ID on the current route offline. Use an explicit provider prefix if an ID itself begins with a provider name and a colon. |
 | `/reasoning` | Choose a [reasoning effort](#reasoning-effort) for the current model. |
 | `/reasoning show`, `/reasoning LEVEL` | Inspect the setting or set a supported level directly. |
@@ -162,7 +163,7 @@ For the initial model, `mint --reasoning-effort high` overrides the saved choice
 
 ### Session and model preferences
 
-**Switching providers.** Save an anonymous chat with `/save NAME` or discard it with `/new` first. Changing providers starts an empty anonymous chat, clears pending attachments and leaves earlier named sessions tied to their original endpoint. To resume one, switch back to that provider, then use `/resume NAME`. Project instructions and workspace tools remain available. The process spending limit and cumulative usage continue across switches. Switching models on the same route keeps the conversation, checkpoints and traces. Inherited workers follow the main route while pinned worker settings stay in effect.
+**Switching providers.** By default, save an anonymous chat with `/save NAME` or discard it with `/new` first: changing providers starts an empty anonymous chat, clears pending attachments and leaves earlier named sessions tied to their original endpoint. Pass `/model --keep-chat [PROVIDER:MODEL]` to carry the current in-memory conversation, summary, and plan over to the new provider. The next request can include previous messages and tool traces. Pending attachments are cleared. The new session stays anonymous unless you use `--durable`, which saves the retained history under a new automatic ID. Earlier sessions stay isolated on their original endpoint. Project instructions and workspace tools remain available. The process spending limit and cumulative usage continue across switches. Switching models on the same route keeps the conversation, checkpoints and traces. Inherited workers follow the main route while pinned worker settings stay in effect.
 
 **Persistent defaults.** In `$MINT_HOME/config.json` (normally `~/.mint/config.json`), set `provider` and `model` for startup. Environment variables and CLI flags take precedence. `favorite_models` takes up to 32 qualified IDs. A picker selection changes the active model without changing the startup default. The commands above update the configuration under a lock and preserve unrelated settings. A provider change with pinned endpoint or price overrides requires a manual configuration review.
 

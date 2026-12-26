@@ -40,9 +40,12 @@ public:
     // Replace models between turns without moving the conversation to another endpoint.
     // 仅在轮次之间更换模型，不将当前对话迁移到其他端点。
     void replace_models(ModelRouter models);
-    // Switch endpoints only by starting an empty chat with a separately scoped repository.
-    // 仅通过新建空白对话并绑定独立作用域的存储库来切换端点。
+    // Start a fresh chat with a separately scoped repository.
+    // 新建空白对话并绑定独立作用域的存储库。
     void start_provider_chat(ModelRouter models, std::unique_ptr<SessionRepository> storage);
+    // Switch endpoints while carrying in-memory chat history, summary, and plan into an anonymous session.
+    // 切换端点并将内存中的对话历史、摘要和计划保留至新的匿名会话。
+    void switch_provider_preserving_chat(ModelRouter models, std::unique_ptr<SessionRepository> storage);
     bool open(const std::string& name, bool allow_new = false, RecoveredUndo* undo = nullptr);
     void save(std::string name);
     void fork_session(std::string name, std::size_t rewind_count = 0);
@@ -72,6 +75,7 @@ public:
 
 private:
     class Monitor;
+    void change_provider(ModelRouter models, std::unique_ptr<SessionRepository> storage, bool keep_chat);
     bool has_unsaved_conversation() const;
     const SessionRepository& repository() const;
     void persist(std::string name);
