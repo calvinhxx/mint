@@ -151,6 +151,7 @@ bool is_edit_glob_pattern(std::string_view pattern) noexcept {
 Settings parse_settings(std::string_view text, bool allow_privileged) {
     if (text.size() > max_settings_bytes)
         throw std::runtime_error("settings.json exceeds 128 KiB.");
+    const auto normalized = strip_jsonc(text);
     // Bound JSON nesting before building the DOM.
     // 在构建 DOM 之前限制 JSON 嵌套深度。
     const auto bounded = [](int depth, Json::parse_event_t, Json&) {
@@ -158,7 +159,7 @@ Settings parse_settings(std::string_view text, bool allow_privileged) {
             throw std::runtime_error("settings.json exceeds maximum nesting depth.");
         return true;
     };
-    const auto data = Json::parse(text.begin(), text.end(), bounded, false);
+    const auto data = Json::parse(normalized.begin(), normalized.end(), bounded, false);
     if (data.is_discarded() || !data.is_object())
         throw std::runtime_error("Invalid JSON in settings.json. Expected a JSON object.");
 

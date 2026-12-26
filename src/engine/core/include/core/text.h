@@ -19,5 +19,8 @@ bool valid_identifier(std::string_view name, std::size_t max_bytes = 48) noexcep
 bool valid_header_name(std::string_view name) noexcept;
 bool is_reserved_http_header(std::string_view lower_name) noexcept;
 std::size_t json_escaped_size(std::string_view text) noexcept;
+// Strip // line comments, /* */ block comments, and safe trailing commas outside JSON strings.
+// 移除 JSON 字符串外部的 // 单行注释、/* */ 块注释以及安全尾逗号。
+std::string strip_jsonc(std::string_view input);
 
 } // namespace mint（命名空间结束）

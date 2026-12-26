@@ -78,6 +78,7 @@ std::optional<std::string> read_regular_config_file(const fs::path& path, std::s
 UserConfig parse_user_config(std::string_view text) {
     if (text.size() > max_config_bytes)
         throw std::runtime_error("config.json exceeds 64 KiB.");
+    const auto normalized = strip_jsonc(text);
     // Reject ambiguous web permissions and limits before duplicate keys are merged.
     // 在合并重复键之前拒绝含义不明确的联网权限与次数限制。
     bool in_web = false, saw_mode = false, saw_searches = false;
@@ -99,7 +100,7 @@ UserConfig parse_user_config(std::string_view text) {
         }
         return true;
     };
-    const auto data = Json::parse(text.begin(), text.end(), bounded, false);
+    const auto data = Json::parse(normalized.begin(), normalized.end(), bounded, false);
     if (data.is_discarded() || !data.is_object())
         throw std::runtime_error("Invalid JSON in config.json. Expected a JSON object.");
 
@@ -251,8 +252,9 @@ void delete_provider_key(std::string_view provider) {
 
 std::string change_model_preference(std::string_view text, std::string_view action,
                                     std::string_view provider, std::string_view model) {
-    const auto current = parse_user_config(text);
-    auto data = nlohmann::ordered_json::parse(text);
+    const auto normalized = strip_jsonc(text);
+    const auto current = parse_user_config(normalized);
+    auto data = nlohmann::ordered_json::parse(normalized);
     if (action == "keychain") {
         auto providers = current.keychain_providers;
         if (std::ranges::find(providers, provider) == providers.end()) providers.emplace_back(provider);

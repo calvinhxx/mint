@@ -74,7 +74,7 @@ Set `web.max_searches` in the user configuration or override it with `MINT_MAX_W
 
 ## User configuration
 
-[User defaults](../src/adapters/providers/config/user_config.cpp) live in `$MINT_HOME/config.json` (default `~/.mint/config.json`). Override `MINT_HOME` with an absolute path; the config file must be a regular, non-symlink JSON file under 64 KiB. Mint reads environment variables directly and ignores `.env`.
+[User defaults](../src/adapters/providers/config/user_config.cpp) live in `$MINT_HOME/config.json` (default `~/.mint/config.json`). Override `MINT_HOME` with an absolute path; both `config.json` and `settings.json` must be regular, non-symlink JSON/JSONC files (supporting `//` line comments, `/* ... */` block comments, and trailing commas) under 64 KiB / 128 KiB respectively. Mint reads environment variables directly and ignores `.env`.
 
 ```json
 {

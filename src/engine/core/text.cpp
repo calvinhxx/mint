@@ -158,4 +158,43 @@ std::size_t json_escaped_size(std::string_view text) noexcept {
     return size;
 }
 
+std::string strip_jsonc(std::string_view input) {
+    // Blank comments instead of erasing them so tokens cannot join and error offsets remain stable.
+    // 用空格覆盖注释，避免相邻词法单元粘连，同时保留原始报错位置。
+    std::string out(input);
+    std::size_t trailing = input.npos;
+    char previous = 0;
+    for (std::size_t i = 0; i < input.size();) {
+        const char ch = input[i];
+        if (ch == '/' && i + 1 < input.size() && (input[i + 1] == '/' || input[i + 1] == '*')) {
+            std::size_t end;
+            if (input[i + 1] == '/') {
+                end = input.find_first_of("\r\n", i + 2);
+                if (end == input.npos) end = input.size();
+            } else {
+                end = input.find("*/", i + 2);
+                if (end == input.npos) break;
+                end += 2;
+            }
+            for (; i < end; ++i)
+                if (out[i] != '\n' && out[i] != '\r') out[i] = ' ';
+            continue;
+        }
+        ++i;
+        if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') continue;
+        if (ch == '"') {
+            while (i < input.size()) {
+                const char byte = input[i++];
+                if (byte == '"') break;
+                if (byte == '\\' && i < input.size()) ++i;
+            }
+        }
+        if ((ch == ']' || ch == '}') && trailing != input.npos) out[trailing] = ' ';
+        trailing = ch == ',' && previous && previous != '[' && previous != '{' && previous != ','
+            ? i - 1 : input.npos;
+        previous = ch;
+    }
+    return out;
+}
+
 } // namespace mint（命名空间结束）

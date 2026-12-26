@@ -282,4 +282,40 @@ int main() {
          }) {
         mint::test::expect_error([&] { static_cast<void>(parse_settings(bad_mcp, true)); });
     }
+
+    // JSONC comments and trailing commas work in config.json and settings.json while preserving URLs and rejecting bad syntax.
+    // config.json 与 settings.json 支持 JSONC 注释与尾逗号，同时保留字符串中的 URL 并继续拒绝非法语法。
+    const auto jsonc_cfg = parse_user_config(R"({
+        // Line comment with trailing comma and URL literal
+        "provider": "openai-chat",
+        "base_url": "https://example.com/v1", /* inline block comment */
+        "web": {
+            "mode": "ask", // comment inside nested object
+        },
+        /* multi-line
+           block comment */
+        "max_steps": 10,
+    })");
+    check(jsonc_cfg.provider == "openai-chat" && jsonc_cfg.base_url == "https://example.com/v1" &&
+          jsonc_cfg.web_mode == "ask" && jsonc_cfg.max_steps == 10,
+          "JSONC user config parse failed");
+    const auto jsonc_settings = parse_settings(R"({
+        // Project settings with comments and trailing commas
+        "skills": ["review",],
+        "permissions": {
+            "allow_commands": ["git status", /* trailing */],
+        },
+    })", true);
+    check(jsonc_settings.skills == std::vector<std::string>{"review"} &&
+          jsonc_settings.permissions.allow_commands == std::vector<std::string>{"git status"},
+          "JSONC settings parse failed");
+    rejected(R"({"provider": "openai" /* unterminated)");
+    rejected(R"({"favorite_models": [,]})");
+    rejected(R"({"favorite_models": ["openai:a",,]})");
+    // Comments are whitespace, never a way to concatenate two tokens.
+    // 注释相当于空白，不能把两个独立的词法单元拼接起来。
+    rejected(R"({"max_steps": 1/**/2})");
+    mint::test::expect_error([] {
+        parse_settings(R"({"mcp_servers":{"demo":{"command":["demo"],"allowed_tools":["x"],"timeout_seconds":1/*x*/0}}})", true);
+    });
 }
