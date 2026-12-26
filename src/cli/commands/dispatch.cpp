@@ -20,6 +20,12 @@ Conversation::CommandEffect Conversation::dispatch_command(std::string_view comm
     const auto [verb, argument] = split_command(command);
     const auto* entry = find_command(command);
     if (!entry) {
+        if (verb.size() > 1 && verb.front() == '/' && host_.extensions.expand_custom_command) {
+            if (auto expanded = host_.extensions.expand_custom_command(verb.substr(1), argument)) {
+                ask(std::move(*expanded), stream);
+                return CommandEffect::Next;
+            }
+        }
         if (verb == "/jobs") print(stderr, "Background jobs are unavailable in this build.\n");
         else print(stderr, "Unknown command. Type /help for usage.\n");
         return CommandEffect::Next;
@@ -135,6 +141,36 @@ Conversation::CommandEffect Conversation::dispatch_command(std::string_view comm
     case CommandId::Agents: {
         if (!argument.empty()) throw std::runtime_error("Use /agents without arguments.");
         print(stderr, host_.extensions.list_agents ? host_.extensions.list_agents(active_agent_) : "No custom agents discovered.\n");
+        break;
+    }
+    case CommandId::Commands: {
+        no_args();
+        print(stderr, host_.extensions.list_custom_commands
+                          ? host_.extensions.list_custom_commands()
+                          : "No custom commands discovered.\n");
+        break;
+    }
+    case CommandId::Init: {
+        if (!planning() && host_.permissions.capability_enabled && !host_.permissions.capability_enabled("edit")) {
+            print(stderr, "Note: file edits are currently off. Draft will be printed; use /permissions edit on to write AGENTS.md.\n");
+        }
+        std::string prompt =
+            "Inspect this repository's structure, build system, test suite, and coding conventions, "
+            "then create or update a concise root AGENTS.md tailored to this codebase.\n"
+            "Include: project overview, directory layout, exact build and test commands, key coding "
+            "conventions, and important guardrails. Keep it factual, concise, and verified against "
+            "existing files. Do not invent commands or paths you did not observe.\n";
+        if (host_.workspace.verification_commands) {
+            const auto checks = host_.workspace.verification_commands();
+            if (!checks.empty()) {
+                prompt += "\nDetected project verification checks:\n";
+                for (const auto& check : checks) prompt += "- " + check + "\n";
+            }
+        }
+        if (!argument.empty()) {
+            prompt += "\nAdditional user notes: " + std::string(argument) + "\n";
+        }
+        ask(std::move(prompt), stream);
         break;
     }
     case CommandId::Clear:

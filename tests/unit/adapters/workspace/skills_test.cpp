@@ -1,4 +1,5 @@
 #include "workspace/skills.h"
+#include "workspace/custom_commands.h"
 #include "support/check.h"
 #include "support/environment.h"
 #include "support/files.h"
@@ -87,4 +88,56 @@ int main() {
         many.push_back({"skill-" + std::to_string(i), std::string(120, 'd'), "project", 100});
     const auto bounded = mint::format_skill_catalog(many);
     check(!bounded.empty() && bounded.size() <= 4096, "Skill catalog exceeded 4 KiB bound");
+
+    // Verify custom slash command discovery, precedence, argument expansion, and safety bounds.
+    // 验证自定义斜杠命令的发现、优先级、参数展开以及安全上限校验。
+    check(mint::discover_custom_commands(ws).empty(), "Expected no custom commands initially");
+    write_file(ws / ".mint/commands/deploy.md",
+               "---\ndescription: \"Project deploy\"\nargument_hint: \"<env>\"\n---\nDeploy target: $ARGUMENTS.\nCheck $ARGUMENTS health.\n");
+    write_file(ws / ".agents/commands/deploy.md",
+               "---\ndescription: Lower priority\n---\nIgnored.\n");
+    write_file(ws / ".claude/commands/review-pr.md",
+               "---\ndescription: Review pull request\nargument-hint: \"[branch]\"\n---\nInspect diff carefully.\n");
+    write_file(home / "commands/deploy.md",
+               "---\ndescription: User copy\n---\nUser fallback.\n");
+    write_file(home / "commands/notes.md",
+               "---\ndescription: User notes\n---\nSummarize open TODOs.\n");
+
+    const auto cmds = mint::discover_custom_commands(ws);
+    check(cmds.size() == 3, "Expected three deduplicated custom commands");
+    check(cmds[0].name == "deploy" && cmds[0].source == "project" &&
+          cmds[0].description == "Project deploy" && cmds[0].argument_hint == "<env>",
+          "Project .mint command should override .agents and user commands");
+    check(cmds[1].name == "notes" && cmds[1].source == "user", "Missing user command");
+    check(cmds[2].name == "review-pr" && cmds[2].source == "project" &&
+          cmds[2].argument_hint == "[branch]", "Missing .claude command or hyphenated argument-hint");
+
+    const auto deploy_doc = mint::load_custom_command(ws, "deploy");
+    check(mint::expand_custom_command(deploy_doc, "staging") ==
+          "Deploy target: staging.\nCheck staging health.", "$ARGUMENTS substitution failed");
+    const auto review_doc = mint::load_custom_command(ws, "review-pr");
+    check(mint::expand_custom_command(review_doc, "main") ==
+          "Inspect diff carefully.\n\nArguments: main", "Fallback Arguments append failed");
+    check(mint::expand_custom_command(review_doc, "") == "Inspect diff carefully.",
+          "Empty argument should not append Arguments line");
+    check(!mint::try_load_custom_command(ws, "nonexistent").has_value(),
+          "Missing custom command should return nullopt");
+
+    write_file(ws / ".mint/commands/oversized.md", std::string(16385, 'x'));
+    bool oversized_cmd_rejected = false;
+    try { static_cast<void>(mint::load_custom_command(ws, "oversized")); }
+    catch (const std::runtime_error&) { oversized_cmd_rejected = true; }
+    check(oversized_cmd_rejected, "Oversized custom command accepted");
+    write_file(ws / ".mint/commands/empty-meta.md", "---\r\n---\r\nRun $ARGUMENTS $ARGUMENTS");
+    const auto repeated = mint::load_custom_command(ws, "empty-meta");
+    check(mint::expand_custom_command(repeated, "tests") == "Run tests tests");
+    mint::test::expect_error([&] { mint::expand_custom_command(repeated, std::string(600000, 'x')); });
+
+    fs::create_symlink(ws / ".mint/commands/deploy.md", ws / ".mint/commands/link-cmd.md", ec);
+    if (!ec) {
+        bool link_cmd_rejected = false;
+        try { static_cast<void>(mint::load_custom_command(ws, "link-cmd")); }
+        catch (const std::runtime_error&) { link_cmd_rejected = true; }
+        check(link_cmd_rejected, "Symlinked custom command accepted");
+    }
 }

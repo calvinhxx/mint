@@ -79,6 +79,8 @@ struct ExtensionHost {
     std::function<std::string(std::string_view active_agent)> list_agents{};
     std::function<std::vector<AgentProfile>()> discover_agent_profiles{};
     std::function<AgentProfile(std::string_view name)> load_agent_profile{};
+    std::function<std::string()> list_custom_commands{};
+    std::function<std::optional<std::string>(std::string_view name, std::string_view argument)> expand_custom_command{};
     std::function<HookDecision(std::string_view event, std::string_view model,
                                std::string_view session, std::string_view detail,
                                std::string_view arguments_json,

@@ -2,6 +2,8 @@ mint_add_library(mint_workspace
     workspace.cpp
     context/agents.cpp
     context/attachments.cpp
+    context/custom_commands.cpp
+    context/frontmatter.cpp
     context/mentions.cpp
     context/project_instructions.cpp
     context/skills.cpp

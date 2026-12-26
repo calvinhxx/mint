@@ -11,6 +11,7 @@
 #include "session/session_store.h"
 #include "workspace/agents.h"
 #include "workspace/attachments.h"
+#include "workspace/custom_commands.h"
 #include "workspace/skills.h"
 #include "workspace/workspace.h"
 #include "workspace_tools/workspace_tools.h"
@@ -79,6 +80,21 @@ std::string list_agents(const std::filesystem::path& root, std::string_view acti
         const bool enabled = !active.empty() && info.name == active;
         out += info.name + "  [" + info.source + (enabled ? ", active" : "") + "]  " +
                std::to_string(info.bytes) + " B";
+        if (!info.description.empty()) out += "  " + info.description;
+        out.push_back('\n');
+    }
+    return out;
+}
+
+// Format discovered project and user custom slash commands for /commands output.
+// 格式化项目级与用户级自定义斜杠命令列表，供 /commands 输出使用。
+std::string list_custom_commands(const std::filesystem::path& root) {
+    const auto found = discover_custom_commands(root);
+    if (found.empty()) return "No custom commands discovered.\n";
+    std::string out;
+    for (const auto& info : found) {
+        out += "/" + info.name + "  [" + info.source + "]";
+        if (!info.argument_hint.empty()) out += "  " + info.argument_hint;
         if (!info.description.empty()) out += "  " + info.description;
         out.push_back('\n');
     }
@@ -214,6 +230,15 @@ WorkspaceHost workspace_host(Workspace workspace, const std::filesystem::path& r
     host.extensions.discover_agent_profiles = [root] { return discover_agent_profiles(root); };
     host.extensions.load_agent_profile = [root](std::string_view name) { return load_agent_profile(root, name); };
     host.extensions.list_agents = [root](std::string_view active) { return list_agents(root, active); };
+    // Wire project and user custom slash commands (.mint/commands/*.md, etc.).
+    // 绑定项目级与用户级自定义斜杠命令（.mint/commands/*.md 等）。
+    host.extensions.list_custom_commands = [root] { return list_custom_commands(root); };
+    host.extensions.expand_custom_command = [root](std::string_view name, std::string_view argument)
+        -> std::optional<std::string> {
+        const auto doc = try_load_custom_command(root, name);
+        if (!doc) return std::nullopt;
+        return expand_custom_command(*doc, argument);
+    };
 
     // Merge settings.json hooks (when not in plan mode) with CLI --hook overrides.
     // 非规划模式下合并 settings.json 中的钩子，并由 CLI --hook 按事件覆盖。

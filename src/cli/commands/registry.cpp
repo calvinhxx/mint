@@ -9,6 +9,8 @@ std::span<const SlashCommand> slash_commands() {
     static const std::vector<SlashCommand> commands = [] {
         std::vector<SlashCommand> items{
             {CommandId::Help, "/help", "Show help"},
+            {CommandId::Init, "/init", "Inspect the repository and draft or update AGENTS.md", "[NOTES]"},
+            {CommandId::Commands, "/commands", "List project and user custom slash commands"},
             {CommandId::Permissions, "/permissions", "Show permissions, rule counts and session grants"},
             {CommandId::Permissions, "/permissions reset", "Revoke temporary grants and keep configured rules"},
             {CommandId::Permissions, "/permissions mode", "Set approval mode (ask|auto-edit|rules|yolo)", "MODE", true},
