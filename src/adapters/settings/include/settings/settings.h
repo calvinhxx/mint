@@ -56,7 +56,11 @@ Settings load_settings(const std::filesystem::path& workspace_root, bool trust_p
 bool is_edit_glob_pattern(std::string_view pattern) noexcept;
 using EditRuleMatcher = std::function<bool(std::string_view path, bool exact_only)>;
 EditRuleMatcher compile_edit_rules_matcher(const std::vector<std::string>& patterns);
-bool command_matches_rule(std::string_view command, std::string_view rule) noexcept;
+enum class CommandSyntax { Posix, PowerShell };
+bool command_matches_rule(std::string_view command, std::string_view rule,
+                          CommandSyntax syntax = CommandSyntax::Posix) noexcept;
 bool command_allowed_by_rule(std::string_view command, std::string_view rule) noexcept;
+bool command_allowed_by_rules(std::string_view command, const std::vector<std::string>& allow_rules,
+                              bool exact_only = false) noexcept;
 
 } // namespace mint（命名空间结束）

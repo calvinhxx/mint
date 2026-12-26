@@ -403,24 +403,126 @@ EditRuleMatcher compile_edit_rules_matcher(const std::vector<std::string>& patte
     };
 }
 
-bool command_matches_rule(std::string_view command, std::string_view rule) noexcept {
-    while (!command.empty() && (command.front() == ' ' || command.front() == '\t'))
-        command.remove_prefix(1);
+namespace {
+
+std::string_view trim_cmd_ws(std::string_view text) noexcept {
+    while (!text.empty() && (text.front() == ' ' || text.front() == '\t' || text.front() == '\r' || text.front() == '\n'))
+        text.remove_prefix(1);
+    while (!text.empty() && (text.back() == ' ' || text.back() == '\t' || text.back() == '\r' || text.back() == '\n'))
+        text.remove_suffix(1);
+    return text;
+}
+
+constexpr std::string_view plain_command_chars =
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 ._/-=:+,@%";
+
+bool command_matches_single_rule(std::string_view command, std::string_view rule) noexcept {
+    command = trim_cmd_ws(command);
     if (rule.empty() || command.empty()) return false;
     if (command == rule) return true;
     if (rule.back() == ' ') return command.starts_with(rule);
     return command.starts_with(rule) && command.size() > rule.size() &&
-           (command[rule.size()] == ' ' || command[rule.size()] == '\t');
+           std::string_view(" \t<>").find(command[rule.size()]) != std::string_view::npos;
+}
+
+// Walk nested command groups once. Stop conservatively if the nesting limit is exceeded.
+// 单次遍历嵌套命令组，超过嵌套深度限制时保守拒绝。
+bool matches_group(std::string_view command, std::string_view rule, std::size_t& pos,
+                   CommandSyntax syntax, char close = 0, unsigned depth = 0) noexcept {
+    if (depth > 16) return true;
+    auto start = pos;
+    bool quoted = false;
+    const auto matches = [&](std::size_t end) {
+        return command_matches_single_rule(command.substr(start, end - start), rule);
+    };
+    while (pos < command.size()) {
+        const auto index = pos++;
+        const char ch = command[index];
+        if (!quoted && ch == close) return matches(index);
+        if (syntax == CommandSyntax::Posix && ch == '\\' && pos < command.size()) {
+            ++pos;
+            continue;
+        }
+        if (!quoted && ch == '\'') {
+            const auto end = command.find('\'', pos);
+            pos = end == command.npos ? command.size() : end + 1;
+            continue;
+        }
+        if (ch == '"') {
+            quoted = !quoted;
+            continue;
+        }
+        const bool substitution = ch == '$' && pos < command.size() && command[pos] == '(';
+        if (substitution || (!quoted && (ch == '(' || ch == '{'))) {
+            if (substitution) ++pos;
+            if (matches_group(command, rule, pos, syntax, ch == '{' ? '}' : ')', depth + 1)) return true;
+            continue;
+        }
+        if (ch == '`') {
+            if (syntax == CommandSyntax::PowerShell) {
+                if (pos < command.size()) ++pos;
+            } else if (matches_group(command, rule, pos, syntax, '`', depth + 1)) {
+                return true;
+            }
+            continue;
+        }
+        if (!quoted && (ch == ';' || ch == '\n' || ch == '\r' || ch == '|' || ch == '&')) {
+            if (matches(index)) return true;
+            start = pos;
+        }
+    }
+    return matches(pos);
+}
+
+} // namespace（匿名命名空间）
+
+bool command_matches_rule(std::string_view command, std::string_view rule, CommandSyntax syntax) noexcept {
+    if (rule.empty()) return false;
+    if (command_matches_single_rule(command, rule)) return true;
+    std::size_t pos = 0;
+    return matches_group(command, rule, pos, syntax);
 }
 
 bool command_allowed_by_rule(std::string_view command, std::string_view rule) noexcept {
-    if (!command_matches_rule(command, rule)) return false;
-    command.remove_prefix(command.find_first_not_of(" \t"));
+    if (!command_matches_single_rule(command, rule)) return false;
+    command = trim_cmd_ws(command);
     if (command == rule) return true;
     // Only extend prefixes with plain words. Shell syntax needs a complete rule or confirmation.
     // 仅用简单参数扩展前缀；含 Shell 语法的命令需要完整规则或人工确认。
-    return command.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 ._/-=:+,@%") ==
-           command.npos;
+    return command.find_first_not_of(plain_command_chars) == command.npos;
+}
+
+bool command_allowed_by_rules(std::string_view command, const std::vector<std::string>& allow_rules,
+                              bool exact_only) noexcept {
+    if (allow_rules.empty()) return false;
+    if (exact_only) {
+        return std::ranges::any_of(allow_rules, [&](const auto& rule) { return command == rule; });
+    }
+    const auto matches_any = [&](std::string_view segment) noexcept {
+        return std::ranges::any_of(allow_rules, [&](const auto& rule) {
+            return command_allowed_by_rule(segment, rule);
+        });
+    };
+    if (matches_any(command)) return true;
+
+    // Every top-level segment must be plain and independently allowed. Exact rules were checked above.
+    // 每个顶层片段都必须是简单命令并单独命中放行规则，完整命令规则已在上方检查。
+    constexpr std::size_t max_segments = 16;
+    std::size_t count = 0;
+    while (!command.empty()) {
+        const auto end = command.find_first_of(";&|\n");
+        const auto segment = trim_cmd_ws(command.substr(0, end));
+        if (++count > max_segments || segment.empty() ||
+            segment.find_first_not_of(plain_command_chars) != segment.npos || !matches_any(segment)) return false;
+        if (end == command.npos) return count > 1;
+        const auto op = command[end];
+        command.remove_prefix(end + 1);
+        if (op == '&' || op == '|') {
+            if (!command.starts_with(op)) return false;
+            command.remove_prefix(1);
+        }
+    }
+    return false;
 }
 
 } // namespace mint（命名空间结束）

@@ -318,4 +318,34 @@ int main() {
     mint::test::expect_error([] {
         parse_settings(R"({"mcp_servers":{"demo":{"command":["demo"],"allowed_tools":["x"],"timeout_seconds":1/*x*/0}}})", true);
     });
+
+    // Compound shell deny rules catch chained segments and command substitutions; compound allow rules
+    // allow safe chains where every segment matches while rejecting pipes, redirections, and substitutions.
+    // 复合 Shell 拒绝规则可拦截串联分段与命令替换；放行规则仅放行各段均安全命中的串联命令，拒绝管道、重定向与命令替换。
+    check(command_matches_rule("echo hi && rm -rf /", "rm -rf"), "Compound && deny bypass");
+    check(command_matches_rule("echo hi; rm -rf /", "rm -rf"), "Compound ; deny bypass");
+    check(command_matches_rule("echo hi | rm -rf /", "rm -rf"), "Compound | deny bypass");
+    check(command_matches_rule("echo $(rm -rf /)", "rm -rf"), "Subshell $() deny bypass");
+    check(command_matches_rule("echo \"$(rm -rf /)\"", "rm -rf"), "Double-quoted $() deny bypass");
+    check(command_matches_rule("echo `rm -rf /`", "rm -rf"), "Backtick deny bypass");
+    check(!command_matches_rule("echo 'rm -rf /'", "rm -rf"), "Single-quoted literal false positive");
+    check(!command_matches_rule("git status && ctest -q", "rm -rf"), "Safe compound falsely matched deny");
+    check(command_matches_rule("echo ok && (blocked arg) > log", "blocked"));
+    check(command_matches_rule("printf test; blocked>log", "blocked"));
+    check(command_matches_rule("echo item\\; blocked", "blocked", CommandSyntax::PowerShell));
+    check(!command_matches_rule("echo item\\; blocked", "blocked", CommandSyntax::Posix));
+    check(command_matches_rule("echo value`n; blocked", "blocked", CommandSyntax::PowerShell));
+    check(command_matches_rule("echo $(echo $(echo $(echo $(echo $(echo $(echo $(echo $(blocked)))))))))", "blocked"));
+    check(!command_matches_rule("echo \"safe ; blocked\"", "blocked"));
+
+    const std::vector<std::string> allows{"git status", "ctest"};
+    check(command_allowed_by_rules("git status && ctest -q", allows), "Safe && compound rejected");
+    check(command_allowed_by_rules("git status ; ctest --output-on-failure", allows), "Safe ; compound rejected");
+    check(command_allowed_by_rules("git status\nctest -q", allows), "Safe newline compound rejected");
+    check(!command_allowed_by_rules("git status && ctest -q", allows, true), "Exact-only rules mode accepted compound");
+    check(!command_allowed_by_rules("git status && curl https://example.com", allows), "Unallowed second segment accepted");
+    check(!command_allowed_by_rules("git status > out.txt", allows), "Redirection accepted");
+    check(!command_allowed_by_rules("git status | cat", allows), "Pipe accepted");
+    check(!command_allowed_by_rules("git status & ctest", allows), "Background & accepted");
+    check(!command_allowed_by_rules("git status && $(ctest)", allows), "Command substitution accepted");
 }

@@ -178,13 +178,11 @@ public:
             prompter = prompter_;
         }
         if (!enabled) throw std::runtime_error("Shell commands disabled. Use /permissions shell on.");
-        const auto matches = [&](const auto& rule) { return command_matches_rule(request.command, rule); };
+        const auto syntax = Workspace::shell_name() == "/bin/sh" ? CommandSyntax::Posix : CommandSyntax::PowerShell;
+        const auto matches = [&](const auto& rule) { return command_matches_rule(request.command, rule, syntax); };
         if (std::ranges::any_of(policy_.deny_commands, matches))
             throw std::runtime_error("Blocked by permission deny rule for this command.");
-        if (std::ranges::any_of(policy_.allow_commands, [&](const auto& rule) {
-                if (mode == PermissionMode::Rules) return request.command == rule;
-                return command_allowed_by_rule(request.command, rule);
-            })) {
+        if (command_allowed_by_rules(request.command, policy_.allow_commands, mode == PermissionMode::Rules)) {
             if (!quiet_rules_) console::print(stderr, "Allowed by permission rule.\n");
             return true;
         }
