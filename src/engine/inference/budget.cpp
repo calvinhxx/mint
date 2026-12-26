@@ -286,6 +286,7 @@ std::uint64_t TurnBudget::reserve(std::uint64_t input_estimate, std::optional<st
     }
     reserved_ = active_;
     pending_ = {input_estimate, 0, output};
+    has_retry_hold_ = false;
     auto& role = reserved_.subagent ? child_slot(0) : primary_;
     if (reserved_.price.unpriced()) {
         // Track unpriced usage explicitly so UIs never show $0.000 as a real price.
@@ -324,6 +325,23 @@ void TurnBudget::check_partial_usage(std::uint64_t input, std::uint64_t output, 
     adjust_pending(input, std::max(output, pending_.output), false);
 }
 
+void TurnBudget::hold_retry_input(std::uint64_t input) {
+    if (!input || !pending_.output) return;
+    const auto used = total();
+    if (overrun_ || input > maximum_tokens || input > limits_.input - used.tokens.input)
+        throw BudgetExceeded("Not enough input budget to retry the request.");
+    const auto charge = cost({input, 0, 0}, reserved_.price);
+    if (charge > limits_.nano_usd - used.nanos)
+        throw BudgetExceeded("Not enough cost budget to retry the request.");
+    auto& role = reserved_.subagent ? child_slot(0) : primary_;
+    role.tokens.input += input;
+    role.nanos += charge;
+    role.reserved += {input, 0, charge};
+    // All attempts share one request slot and one unconfirmed flag.
+    // 同一次请求的所有尝试共用一个请求名额和一个待确认标记。
+    has_retry_hold_ = true;
+}
+
 void TurnBudget::settle_output(std::uint64_t known_input, std::uint64_t output) {
     if (!output) return check_partial_usage(known_input, 0);
     adjust_pending(known_input, output, true);
@@ -356,6 +374,25 @@ void TurnBudget::adjust_pending(std::uint64_t known_input, std::uint64_t output,
     }
 }
 
+void TurnBudget::release_pending() noexcept {
+    // Only release an unsettled hold; settled requests leave pending_.output at zero.
+    // 仅释放尚未结算的预留；已结算请求的 pending_.output 为零。
+    if (!pending_.output) return;
+    auto& role = reserved_.subagent ? child_slot(0) : primary_;
+    role.tokens.input -= pending_.input;
+    role.tokens.output -= pending_.output;
+    role.nanos -= pending_hold_.nano_usd;
+    role.reserved.input -= pending_hold_.input;
+    role.reserved.output -= pending_hold_.output;
+    role.reserved.nano_usd -= pending_hold_.nano_usd;
+    if (!has_retry_hold_) {
+        --role.requests;
+        --role.unconfirmed;
+    }
+    pending_ = {};
+    pending_hold_ = {};
+}
+
 void TurnBudget::settle(Usage actual, bool cache_reported) {
     // Ignore invalid counters. Bound arithmetic even if a gateway reports huge numbers.
     // 忽略无效计数。即使网关返回极大的数值，也要避免算术溢出。
@@ -373,7 +410,7 @@ void TurnBudget::settle(Usage actual, bool cache_reported) {
     role.tokens.cached += actual.cached;
     role.nanos = role.nanos - cost(pending_, reserved_.price) + cost(actual, reserved_.price);
     replace_hold({});
-    --role.unconfirmed;
+    if (!has_retry_hold_) --role.unconfirmed;
     pending_ = {};
     const auto used = total();
     if (over_cap || used.tokens.input > limits_.input || used.tokens.output > limits_.output ||

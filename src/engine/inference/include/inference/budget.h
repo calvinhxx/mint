@@ -114,9 +114,15 @@ public:
     // 模型上限只能缩小本次请求的预留，不会改变后续请求的额度。
     std::uint64_t reserve(std::uint64_t input_estimate, std::optional<std::uint64_t> model_limit = {});
     void check_partial_usage(std::uint64_t input, std::uint64_t output, std::uint64_t total = 0);
+    // Keep a failed attempt's input separate from the reservation reused by the next attempt.
+    // 单独保留失败尝试的输入用量，下一次尝试继续使用原请求的预留。
+    void hold_retry_input(std::uint64_t input);
     // A complete response can confirm output while a missing cache count leaves input uncertain.
     // 完整响应可确认输出量，但缓存计数缺失时仍需保留输入预留。
     void settle_output(std::uint64_t known_input, std::uint64_t output);
+    // Release the active pending reservation after a confirmed non-billed pre-inference rejection.
+    // 在确认请求未被计费（如推理前 4xx 拒绝）后释放当前挂起预留。
+    void release_pending() noexcept;
     void settle(Usage actual, bool cache_reported);
     BudgetSnapshot snapshot() const;
     // The child role aggregates all worker slots. Summary charges belong only to the turn total.
@@ -161,6 +167,7 @@ private:
     Rate reserved_;
     Usage pending_;
     ReservedUsage pending_hold_;
+    bool has_retry_hold_ = false;
     std::function<void()> before_first_;
     bool overrun_ = false;
     bool out_of_range_ = false;

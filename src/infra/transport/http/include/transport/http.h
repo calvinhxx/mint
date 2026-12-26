@@ -25,6 +25,7 @@ struct HttpResponse {
     std::string body;
     bool event_stream = false;
     std::optional<long> retry_after_seconds;
+    std::optional<long> retry_after_ms;
     std::string content_type;
     std::string mcp_session_id;
     std::string request_id;

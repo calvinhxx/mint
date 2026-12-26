@@ -526,6 +526,23 @@ void unknown_price() {
     check(parent.unpriced() && parent.snapshot().unpriced && parent.child_snapshot(std::size_t{2}).unpriced);
     check(!parent.role_snapshot(false).unpriced && parent.snapshot().nano_usd == 400);
 }
+
+void release_pending_hold() {
+    // release_pending() reverses an unsettled hold cleanly and is idempotent.
+    // release_pending() 干净地回滚未结算预留，且重复调用或结算后调用均为幂等空操作。
+    TurnBudget budget({.per_request = 64, .input = 200, .output = 128, .nano_usd = 50000, .price = {10, 0, 20}});
+    budget.reserve(80);
+    check(budget.snapshot().requests == 1 && budget.snapshot().unconfirmed == 1);
+    budget.release_pending();
+    check(budget.snapshot() == BudgetSnapshot{});
+    budget.release_pending();
+    check(budget.snapshot() == BudgetSnapshot{});
+    budget.reserve(50);
+    budget.settle({40, 0, 10}, true);
+    const auto settled = budget.snapshot();
+    budget.release_pending();
+    check(budget.snapshot() == settled);
+}
 } // namespace（匿名命名空间）
 
 int main() {
@@ -544,4 +561,5 @@ int main() {
     cache_writes_and_tiers();
     child_shares();
     unknown_price();
+    release_pending_hold();
 }

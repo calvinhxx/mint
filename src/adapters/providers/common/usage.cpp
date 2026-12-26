@@ -14,9 +14,10 @@ std::optional<std::uint64_t> token_count(const Json& object, const char* key) {
     return it->get<std::uint64_t>();
 }
 
-void account_openai_usage(const Json& response, TurnBudget& budget, Api api, bool complete, bool has_output) {
+std::optional<Usage> account_openai_usage(const Json& response, TurnBudget& budget, Api api,
+                                         bool complete, bool has_output) {
     const auto usage = response.find("usage");
-    if (usage == response.end() || !usage->is_object()) return;
+    if (usage == response.end() || !usage->is_object()) return {};
     const bool chat = api == Api::ChatCompletions;
     const auto input = token_count(*usage, chat ? "prompt_tokens" : "input_tokens");
     const auto output = token_count(*usage, chat ? "completion_tokens" : "output_tokens");
@@ -51,11 +52,16 @@ void account_openai_usage(const Json& response, TurnBudget& budget, Api api, boo
         known_output = std::max(known_output, *total - *input);
     if (total && !input && output && *total >= *output)
         known_input = std::max(known_input, *total - *output);
-    if (!complete || !input || !output || invalid || *input != known_input || *output != known_output ||
+    if (!input || !output || invalid || *input != known_input || *output != known_output ||
         (*output == 0 && has_output) ||
-        (usage->contains("total_tokens") && (!total || *total < *input || *total - *input != *output)))
-        return budget.check_partial_usage(known_input, known_output, total.value_or(0));
-    budget.settle({*input, reads, *output, written}, cached.has_value());
+        (usage->contains("total_tokens") && (!total || *total < *input || *total - *input != *output))) {
+        budget.check_partial_usage(known_input, known_output, total.value_or(0));
+        return {};
+    }
+    const Usage reported{*input, reads, *output, written};
+    if (complete) budget.settle(reported, cached.has_value());
+    else budget.check_partial_usage(*input, *output, total.value_or(0));
+    return reported;
 }
 
 } // namespace mint（命名空间结束）

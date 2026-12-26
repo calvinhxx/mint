@@ -22,9 +22,9 @@ bool is_retryable_status(long status) noexcept {
            status == 502 || status == 503 || status == 504 || status == 529;
 }
 
-std::chrono::milliseconds retry_delay(std::size_t attempt, std::optional<long> retry_after) noexcept {
-    if (retry_after) {
-        return std::chrono::milliseconds(std::min(*retry_after, 10L) * 1000L);
+std::chrono::milliseconds retry_delay(std::size_t attempt, std::optional<long> retry_after_ms) noexcept {
+    if (retry_after_ms) {
+        return std::chrono::milliseconds(std::clamp(*retry_after_ms, 0L, 60000L));
     }
     const auto shift = std::min<std::size_t>(attempt, 4);
     const auto base = 250u << shift;
@@ -286,7 +286,7 @@ HttpResponse HttpProvider::exchange(const Turn& turn, TurnBudget& budget, std::s
                 const auto detail = parse_error_detail(reply.body);
                 if (detail.code == "insufficient_quota" || detail.type == "insufficient_quota") break;
             }
-            wait_for_retry(reply.status, reply.retry_after_seconds);
+            wait_for_retry(reply.status, reply.retry_after_ms);
             continue;
         }
         break;

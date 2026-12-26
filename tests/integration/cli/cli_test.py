@@ -292,6 +292,56 @@ def test_cli(mint, root, server):
         encoding="utf-8", capture_output=True, timeout=10)
     assert bad_attach.returncode != 0 and not server.calls, bad_attach
 
+    # Verify retry-after-ms, HTTP-date Retry-After, and zero-output transient SSE response.failed retries.
+    # 验证 retry-after-ms、HTTP-date Retry-After 以及零输出瞬态 response.failed SSE 重试。
+    from email.utils import formatdate
+    import time
+
+    class ExtraRetryHandler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            idx = self.server.hits
+            self.server.hits += 1
+            if idx == 0:
+                self.send_response(429)
+                self.send_header("retry-after-ms", "25")
+                self.end_headers()
+            elif idx == 1:
+                self.send_response(429)
+                self.send_header("Retry-After", formatdate(time.time() - 5, usegmt=True))
+                self.end_headers()
+            elif idx == 2:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                evt = {"type": "response.failed", "response": {"status": "failed", "output": [],
+                       "error": {"code": "server_error", "message": "transient"},
+                       "usage": {"input_tokens": 10, "output_tokens": 0, "total_tokens": 10}}}
+                self.wfile.write(f"data: {json.dumps(evt)}\n\n".encode())
+            else:
+                body = json.dumps(completed(MESSAGE)[1]).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+    with HTTPServer(("127.0.0.1", 0), ExtraRetryHandler) as extra_srv, serving(extra_srv):
+        extra_srv.hits = 0
+        extra_env = responses_env(root, extra_srv, MINT_MAX_RETRIES="3")
+        extra_res = subprocess.run([mint, "--json", "--stream", "hello"], cwd=root, env=extra_env,
+                                   input="", encoding="utf-8", capture_output=True, timeout=15)
+        assert extra_res.returncode == 0 and extra_srv.hits == 4, (extra_res, extra_srv.hits)
+        extra_retries = [ev for ev in map(json.loads, extra_res.stdout.splitlines())
+                         if ev["type"] == "inference_retry"]
+        assert len(extra_retries) == 3, extra_retries
+        assert extra_retries[0]["delay_ms"] == 25, extra_retries[0]
+        assert extra_retries[1]["delay_ms"] == 0, extra_retries[1]
+        assert extra_retries[2]["http_status"] == 0, extra_retries[2]
+
 
 if __name__ == "__main__":
     run_scripted(test_cli)

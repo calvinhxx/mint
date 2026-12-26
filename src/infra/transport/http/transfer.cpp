@@ -7,6 +7,7 @@
 #include <charconv>
 #include <chrono>
 #include <cstdint>
+#include <ctime>
 #include <exception>
 #include <limits>
 #include <string_view>
@@ -208,6 +209,7 @@ struct ResponseSink {
     std::exception_ptr error{};
     std::size_t received = 0;
     std::size_t content_length = 0;
+    bool retry_after_ms_explicit = false;
     bool oversized = false;
     using Clock = std::chrono::steady_clock;
     Clock::time_point finish_by = Clock::time_point::max();
@@ -234,6 +236,8 @@ std::size_t receive_header(char* data, std::size_t size, std::size_t count, void
     // 在代理 CONNECT 或 100-Continue 响应切换时重置当前响应头状态。
     if (line.starts_with("HTTP/")) {
         sink.response.retry_after_seconds.reset();
+        sink.response.retry_after_ms.reset();
+        sink.retry_after_ms_explicit = false;
         sink.response.mcp_session_id.clear();
         sink.response.request_id.clear();
         if (sink.redirect_location) sink.redirect_location->clear();
@@ -244,12 +248,38 @@ std::size_t receive_header(char* data, std::size_t size, std::size_t count, void
     if (colon == line.npos) return bytes;
     const auto name = trim_ows(line.substr(0, colon));
     const auto value = trim_ows(line.substr(colon + 1));
-    if (header_equals(name, "Retry-After")) {
-        long seconds = 0;
+    if (header_equals(name, "retry-after-ms")) {
+        long ms = 0;
         const auto* end = value.data() + value.size();
-        const auto [ptr, ec] = std::from_chars(value.data(), end, seconds);
-        if (ec == std::errc{} && ptr == end && seconds >= 0)
-            sink.response.retry_after_seconds = std::min(seconds, 60L);
+        const auto [ptr, ec] = std::from_chars(value.data(), end, ms);
+        if (ec == std::errc{} && ptr == end && ms >= 0) {
+            const auto clamped = std::min(ms, 60000L);
+            sink.response.retry_after_ms = clamped;
+            sink.response.retry_after_seconds = (clamped + 999L) / 1000L;
+            sink.retry_after_ms_explicit = true;
+        }
+    } else if (header_equals(name, "Retry-After")) {
+        if (!sink.retry_after_ms_explicit) {
+            long seconds = 0;
+            const auto* end = value.data() + value.size();
+            const auto [ptr, ec] = std::from_chars(value.data(), end, seconds);
+            if (ec == std::errc{} && ptr == end && seconds >= 0) {
+                const auto clamped = std::min(seconds, 60L);
+                sink.response.retry_after_seconds = clamped;
+                sink.response.retry_after_ms = clamped * 1000L;
+            } else if (!value.empty() && value.size() <= 64) {
+                // Support RFC 9110 HTTP-date Retry-After values, bounded to 60s.
+                // 支持 RFC 9110 HTTP-date 格式的 Retry-After，上限 60 秒。
+                const std::string date_text(value);
+                const std::time_t parsed = curl_getdate(date_text.c_str(), nullptr);
+                if (parsed != static_cast<std::time_t>(-1)) {
+                    const std::time_t now = std::time(nullptr);
+                    const long delta = parsed > now ? static_cast<long>(std::min<std::time_t>(parsed - now, 60)) : 0L;
+                    sink.response.retry_after_seconds = delta;
+                    sink.response.retry_after_ms = delta * 1000L;
+                }
+            }
+        }
     } else if (header_equals(name, "Content-Length")) {
         std::size_t length = 0;
         const auto* end = value.data() + value.size();

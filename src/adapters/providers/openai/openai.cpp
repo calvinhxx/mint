@@ -61,9 +61,9 @@ Json request_settings(const Turn& turn, const ModelProfile& profile,
     return body;
 }
 
-void account_usage(const Json& response, TurnBudget& budget, bool complete = true) {
+std::optional<Usage> account_usage(const Json& response, TurnBudget& budget, bool complete = true) {
     const auto output = response.find("output");
-    account_openai_usage(response, budget, Api::Responses, complete, output != response.end() && !output->empty());
+    return account_openai_usage(response, budget, Api::Responses, complete, output != response.end() && !output->empty());
 }
 
 std::string string_or(const Json& object, const char* key) {
@@ -138,21 +138,26 @@ public:
         const auto& type = event.at("type").get_ref<const std::string&>();
         if (type == "response.completed") {
             account_usage(event.at("response"), budget_);
-            accounted_ = true;
             result_ = parse_response(event.at("response"));
         } else if (type == "response.failed" || type == "error" || type == "response.incomplete") {
             bool transient = false;
             if (const auto err = event.find("error"); err != event.end() && is_transient_error(*err))
                 transient = true;
             if (const auto resp = event.find("response"); resp != event.end() && resp->is_object()) {
-                partial_response_ = *resp;
                 if (const auto err = resp->find("error"); err != resp->end() && is_transient_error(*err))
                     transient = true;
-                account_usage(*partial_response_, budget_, false);
-                accounted_ = true;
+                if (const auto output = resp->find("output"); output != resp->end() && !output->empty())
+                    saw_output_ = true;
+                // Check for overruns before retrying. Ambiguous usage cannot prove zero output.
+                // 重试前先检查是否超限。用量不明确时无法确认输出为零。
+                if (const auto usage = resp->find("usage"); usage != resp->end() && !usage->is_null()) {
+                    const auto reported = account_usage(*resp, budget_, false);
+                    if (!reported || reported->output) retry_input_.reset();
+                    else retry_input_ = reported->input;
+                }
+                if (type == "response.incomplete" && is_max_output_tokens(*resp))
+                    throw std::runtime_error("Responses API reached its output limit.");
             }
-            if (type == "response.incomplete" && partial_response_ && is_max_output_tokens(*partial_response_))
-                throw std::runtime_error("Responses API reached its output limit.");
             if (transient) throw ProviderUnavailable("Model response failed or was incomplete");
             throw std::runtime_error("Model response failed or was incomplete");
         } else if (type == "response.reasoning_summary_text.delta" || type == "response.reasoning_text.delta") {
@@ -174,9 +179,11 @@ public:
     }
 
     bool complete() const { return result_.has_value(); }
-    bool has_output() const { return saw_output_ || accounted_ || partial_response_.has_value(); }
-    bool accounted() const { return accounted_; }
-    const Json* partial_response() const { return partial_response_ ? &*partial_response_ : nullptr; }
+    bool can_retry() const { return !saw_output_ && !complete() && retry_input_.has_value(); }
+    void prepare_retry() {
+        budget_.hold_retry_input(*retry_input_);
+        retry_input_ = 0;
+    }
 
     ModelReply finish() {
         if (!result_) throw std::runtime_error("Model response stream ended before completion");
@@ -187,34 +194,23 @@ private:
     const Turn& turn_;
     TurnBudget& budget_;
     std::optional<std::pair<int, int>> last_part_;
-    std::optional<Json> partial_response_;
+    std::optional<std::uint64_t> retry_input_ = 0;
     bool saw_output_ = false;
-    bool accounted_ = false;
     std::optional<ModelReply> result_;
 };
 
 } // namespace（匿名命名空间）
 
 ModelReply OpenAIResponses::infer(const Turn& turn, TurnBudget& budget, std::size_t context_target) try {
-    std::optional<ResponseStream> stream;
-    stream.emplace(turn, budget);
-    HttpResponse reply;
-    try {
-        reply = exchange(turn, budget, context_target, request_settings(turn, profile(), capabilities_),
-                         [&](std::string_view data) {
-            stream->receive(data);
-            return stream->complete();
+    ResponseStream stream(turn, budget);
+    const auto reply = exchange(turn, budget, context_target, request_settings(turn, profile(), capabilities_),
+        [&](std::string_view data) {
+            stream.receive(data);
+            return stream.complete();
         },
-        [&] { return !stream->has_output(); },
-        [&] { stream.emplace(turn, budget); });
-    } catch (...) {
-        // Account any observed partial usage before propagating stream failures.
-        // 在传播流式异常前先结算已观测到的部分用量。
-        if (stream && !stream->accounted() && stream->partial_response())
-            account_usage(*stream->partial_response(), budget, false);
-        throw;
-    }
-    if (reply.event_stream) return stream->finish();
+        [&] { return stream.can_retry(); },
+        [&] { stream.prepare_retry(); });
+    if (reply.event_stream) return stream.finish();
     const auto response = Json::parse(reply.body);
     account_usage(response, budget);
     return parse_response(response);
