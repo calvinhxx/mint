@@ -48,8 +48,6 @@ PermissionMode parse_permission_mode_name(std::string_view mode) {
     throw std::runtime_error("Expected permission mode ask, auto-edit, rules or yolo.");
 }
 
-thread_local ScopedMcpApprover::Approver tls_mcp_approver{};
-
 class PermissionState {
 public:
     PermissionState(PermissionRules policy, PermissionMode mode, bool quiet_rules,
@@ -300,18 +298,6 @@ std::string permission_summary(const CliOptions& cli, const Settings& settings,
 
 } // namespace（匿名命名空间）
 
-ScopedMcpApprover::ScopedMcpApprover(Approver approver) : previous_(std::move(tls_mcp_approver)) {
-    tls_mcp_approver = std::move(approver);
-}
-
-ScopedMcpApprover::~ScopedMcpApprover() {
-    tls_mcp_approver = std::move(previous_);
-}
-
-ScopedMcpApprover::Approver ScopedMcpApprover::current() {
-    return tls_mcp_approver;
-}
-
 SessionPermissions make_permissions(const CliOptions& cli, const UserConfig& defaults, const Settings& settings) {
     SessionPermissions result;
     auto& approvals = result.approvals;
@@ -380,7 +366,7 @@ SessionPermissions make_permissions(const CliOptions& cli, const UserConfig& def
     result.reset = [state, web = result.web] { state->clear(true); web->reset(true); };
     result.end_turn = [state, web = result.web] { state->clear(false); web->reset(false); };
     result.set_approval_prompter = [state](console::ApprovalPrompter p) { state->set_prompter(std::move(p)); };
-    result.approve_mcp = [state](std::string_view tool, std::string_view preview) {
+    approvals.approve_mcp = [state](std::string_view tool, std::string_view preview) {
         return state->confirm_mcp(tool, preview);
     };
     result.set_capability = [state](std::string_view cap, bool enabled) {

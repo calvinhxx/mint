@@ -26,7 +26,16 @@ struct WorkspaceApprovals {
     // Optional live output callback invoked with stdout/stderr chunks during run_command.
     // 可选的实时输出回调，在 run_command 执行期间接收 stdout/stderr 分块数据。
     std::function<void(std::string_view)> on_command_output{};
+    // Optional approval callback for non-read-only MCP tools.
+    // 可选的非只读 MCP 工具审批回调。
+    std::function<bool(std::string_view tool, std::string_view preview)> approve_mcp{};
 };
+
+// Launch each connection once with bounded concurrency. The caller registers the results in order.
+// 限制并发数，每个连接仅初始化一次。调用方按原有顺序注册结果。
+using ServerInitializer = std::function<void(std::size_t, const std::function<bool()>&)>;
+void initialize_tool_servers(std::size_t count, const std::function<bool()>& cancelled,
+                             const ServerInitializer& connect);
 
 bool web_fetch_available() noexcept;
 std::string web_read_target(const std::string& url, const std::string& github_repo, bool allow_loopback = false);

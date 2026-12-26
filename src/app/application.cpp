@@ -141,7 +141,6 @@ int start_conversation(CliOptions cli, const fs::path& root, const UserConfig& d
     const bool clean = input.kind == ConversationInput::Kind::NoChanges;
     ToolSet tools;
     if (!clean) {
-        ScopedMcpApprover mcp_scope(permissions.approve_mcp);
         tools = connect_tools(workspace, approvals, host.permissions.web, cli, settings, root);
     }
     host.extensions.list_mcp = [summary = std::move(tools.mcp_summary)] {

@@ -8,6 +8,10 @@
 #error "Workspace tools must be usable without the agent loop"
 #endif
 
+#include <array>
+#include <chrono>
+#include <future>
+#include <thread>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -15,6 +19,30 @@
 int main() {
     using namespace mint;
     using mint::test::check;
+
+    // Every server gets exactly one slot. Failures propagate after all started callbacks return.
+    // 每个服务仅初始化一次，错误在所有已启动的回调结束后传播。
+    std::array<int, ToolRegistry::parallel_limit * 2 + 1> calls{};
+    initialize_tool_servers(calls.size(), {}, [&](std::size_t i, const auto&) { ++calls.at(i); });
+    for (const auto count : calls) check(count == 1);
+    std::promise<void> started;
+    auto ready = started.get_future();
+    bool stopped = false;
+    const auto failure = test::expect_error([&] {
+        initialize_tool_servers(2, {}, [&](std::size_t i, const auto& cancel) {
+            if (!i) {
+                check(ready.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+                throw std::runtime_error("connection refused");
+            }
+            started.set_value();
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+            while (!cancel() && std::chrono::steady_clock::now() < deadline)
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            stopped = cancel();
+        });
+    });
+    check(failure == "connection refused" && stopped);
+
     const mint::test::TempDir temp("workspace-tools");
     const auto tools = workspace_tools(Workspace(temp.path));
     std::set<std::string> names;

@@ -1,6 +1,7 @@
 #include "workspace_tools/workspace_tools.h"
 #include "core/cancellation.h"
 #include "core/text.h"
+#include "core/worker_group.h"
 #include "web_fetch.h"
 #include "workspace/worker_drafts.h"
 
@@ -12,6 +13,17 @@
 #include <string_view>
 
 namespace mint {
+
+void initialize_tool_servers(std::size_t count, const std::function<bool()>& cancelled,
+                             const ServerInitializer& connect) {
+    if (!count) return;
+    if (count == 1) return connect(0, cancelled);
+    const auto width = std::min(count, ToolRegistry::parallel_limit);
+    run_group(width, cancelled, [&](std::size_t slot, const auto& stop) {
+        for (auto i = slot; i < count && !stop(); i += width) connect(i, stop);
+    });
+}
+
 namespace {
 void check_capabilities(const WorkspaceApprovals& approvals) {
     if ((approvals.web || approvals.approve_web) && !web_fetch_available())

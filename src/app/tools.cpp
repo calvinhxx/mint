@@ -1,5 +1,4 @@
 #include "tools.h"
-#include "permissions.h"
 #include "cli/cli_options.h"
 #include "cli/console.h"
 #include "cli/web.h"
@@ -13,8 +12,23 @@
 #include <chrono>
 #include <cstdlib>
 #include <stdexcept>
+#include <vector>
 
 namespace mint::app {
+namespace {
+
+template<class Client, class Pending>
+auto connect_servers(const std::vector<Pending>& pending) {
+    console::TurnInterrupt guard;
+    std::vector<std::shared_ptr<Client>> connected(pending.size());
+    initialize_tool_servers(pending.size(), console::TurnInterrupt::cancelled,
+                            [&](std::size_t i, const auto& cancelled) {
+                                connected[i] = Client::connect(pending[i].config, cancelled);
+                            });
+    return connected;
+}
+
+} // namespace（匿名命名空间）
 
 AgentConfig agent_config(const CliOptions& cli, const UserConfig& user_config, const WorkspaceApprovals& approvals) {
     AgentConfig config;
@@ -65,31 +79,41 @@ ToolSet connect_tools(const Workspace& workspace, const WorkspaceApprovals& appr
     const bool allow_stdio_servers = !cli.plan_only && Workspace::capabilities().shell;
     if (allow_stdio_servers) {
         const auto default_lsp_timeout = budget_env_count("MINT_LSP_TIMEOUT_SECONDS", 15, 1, 60);
+        struct PendingLsp {
+            std::string summary;
+            std::string log_name;
+            LspServerConfig config;
+        };
+        std::vector<PendingLsp> pending_lsp;
+        pending_lsp.reserve(settings.lsp_servers.size() + (cli.lsp_server ? 1 : 0));
         for (const auto& entry : settings.lsp_servers) {
-            console::TurnInterrupt guard;
             LspServerConfig lsp_config;
             lsp_config.workspace_root = root;
             lsp_config.command = entry.command;
             lsp_config.extensions = entry.extensions;
             lsp_config.timeout = std::chrono::seconds(entry.timeout_seconds);
-            tools.lsp_clients.push_back(LspClient::connect(lsp_config, console::TurnInterrupt::cancelled));
             std::string exts;
             for (const auto& ext : entry.extensions) {
                 if (!exts.empty()) exts += ',';
                 exts += ext;
             }
-            tools.lsp_summary += entry.name + "  " + (exts.empty() ? "*" : exts) + "\n";
-            MINT_LOG_INFO("[cli] lsp_connected server=" + entry.name);
+            pending_lsp.push_back({entry.name + "  " + (exts.empty() ? "*" : exts) + "\n",
+                                   entry.name, std::move(lsp_config)});
         }
         if (cli.lsp_server) {
-            console::TurnInterrupt guard;
             LspServerConfig lsp_config;
             lsp_config.workspace_root = root;
             lsp_config.command = split_lsp_command(*cli.lsp_server);
             lsp_config.timeout = std::chrono::seconds(default_lsp_timeout);
-            tools.lsp_clients.push_back(LspClient::connect(lsp_config, console::TurnInterrupt::cancelled));
-            tools.lsp_summary += "cli  " + *cli.lsp_server + "\n";
-            MINT_LOG_INFO("[cli] lsp_connected server=cli");
+            pending_lsp.push_back({"cli  " + *cli.lsp_server + "\n", "cli", std::move(lsp_config)});
+        }
+        if (!pending_lsp.empty()) {
+            auto connected = connect_servers<LspClient>(pending_lsp);
+            for (std::size_t i = 0; i < pending_lsp.size(); ++i) {
+                tools.lsp_clients.push_back(std::move(connected[i]));
+                tools.lsp_summary += pending_lsp[i].summary;
+                MINT_LOG_INFO("[cli] lsp_connected server=" + pending_lsp[i].log_name);
+            }
         }
     }
 
@@ -121,11 +145,18 @@ ToolSet connect_tools(const Workspace& workspace, const WorkspaceApprovals& appr
 
     if (allow_http_mcp || allow_stdio_servers) {
         const auto default_mcp_timeout = budget_env_count("MINT_MCP_TIMEOUT_SECONDS", 15, 1, 60);
-        const auto approve_mcp = ScopedMcpApprover::current();
+        const auto& approve_mcp = approvals.approve_mcp;
+        struct PendingMcp {
+            std::string summary_prefix;
+            std::string log_prefix;
+            McpServerConfig config;
+        };
+        std::vector<PendingMcp> pending_mcp;
+        // Validate environment tokens and launch commands on the main thread before spawning worker threads.
+        // 在主线程先完成环境变量令牌与启动命令校验，再并发连接各 MCP 服务。
         for (const auto& entry : settings.mcp_servers) {
             const bool is_http = !entry.url.empty();
             if (is_http ? !allow_http_mcp : !allow_stdio_servers) continue;
-            console::TurnInterrupt guard;
             McpServerConfig mcp_config;
             mcp_config.server_name = entry.name;
             mcp_config.command = entry.command;
@@ -147,39 +178,35 @@ ToolSet connect_tools(const Workspace& workspace, const WorkspaceApprovals& appr
             mcp_config.allowed_tools = entry.allowed_tools;
             mcp_config.timeout = std::chrono::seconds(entry.timeout_seconds);
             mcp_config.approve_tool = approve_mcp;
-            auto client = McpClient::connect(mcp_config, console::TurnInterrupt::cancelled);
-            const auto registered = client->register_tools(tools.registry);
-            tools.mcp_clients.push_back(std::move(client));
-            tools.mcp_summary += entry.name + "  " + (is_http ? "http" : "stdio") +
-                                 "  tools=" + std::to_string(registered.size()) + "\n";
-            MINT_LOG_INFO("[cli] mcp_connected server=" + entry.name +
-                          " tools=" + std::to_string(registered.size()));
+            pending_mcp.push_back({entry.name + "  " + (is_http ? "http" : "stdio"),
+                                   "server=" + entry.name + " ", std::move(mcp_config)});
         }
         if (cli.mcp_url && allow_http_mcp) {
-            console::TurnInterrupt guard;
             McpServerConfig mcp_config;
             mcp_config.url = *cli.mcp_url;
             mcp_config.allowed_tools = cli.mcp_tools;
             mcp_config.timeout = std::chrono::seconds(default_mcp_timeout);
             mcp_config.approve_tool = approve_mcp;
-            auto client = McpClient::connect(mcp_config, console::TurnInterrupt::cancelled);
-            const auto registered = client->register_tools(tools.registry);
-            tools.mcp_clients.push_back(std::move(client));
-            tools.mcp_summary += "cli  http  tools=" + std::to_string(registered.size()) + "\n";
-            MINT_LOG_INFO("[cli] mcp_connected transport=http tools=" + std::to_string(registered.size()));
+            pending_mcp.push_back({"cli  http", "transport=http ", std::move(mcp_config)});
         }
         if (cli.mcp_server && allow_stdio_servers) {
-            console::TurnInterrupt guard;
             McpServerConfig mcp_config;
             mcp_config.command = split_mcp_command(*cli.mcp_server);
             mcp_config.allowed_tools = cli.mcp_tools;
             mcp_config.timeout = std::chrono::seconds(default_mcp_timeout);
             mcp_config.approve_tool = approve_mcp;
-            auto client = McpClient::connect(mcp_config, console::TurnInterrupt::cancelled);
-            const auto registered = client->register_tools(tools.registry);
-            tools.mcp_clients.push_back(std::move(client));
-            tools.mcp_summary += "cli  stdio  tools=" + std::to_string(registered.size()) + "\n";
-            MINT_LOG_INFO("[cli] mcp_connected tools=" + std::to_string(registered.size()));
+            pending_mcp.push_back({"cli  stdio", "", std::move(mcp_config)});
+        }
+        if (!pending_mcp.empty()) {
+            auto connected = connect_servers<McpClient>(pending_mcp);
+            for (std::size_t i = 0; i < pending_mcp.size(); ++i) {
+                const auto registered = connected[i]->register_tools(tools.registry);
+                tools.mcp_clients.push_back(std::move(connected[i]));
+                tools.mcp_summary += pending_mcp[i].summary_prefix +
+                                     "  tools=" + std::to_string(registered.size()) + "\n";
+                MINT_LOG_INFO("[cli] mcp_connected " + pending_mcp[i].log_prefix +
+                              "tools=" + std::to_string(registered.size()));
+            }
         }
         if (!tools.lsp_clients.empty()) {
             const auto registered = LspClient::register_routed_tools(tools.registry, tools.lsp_clients);
