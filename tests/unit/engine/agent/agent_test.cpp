@@ -996,4 +996,39 @@ int main() {
         TurnOptions both{.allow_write_tools = true, .allow_command_tools = true};
         check(agent.ask(session, "both-enabled", both) == "ok");
     }
+
+    // Verify ToolTrace captures write/command first-line summaries and move_file targets without command arguments while keeping read_file summary empty.
+    // 验证 ToolTrace 为写/命令工具记录首行状态摘要、补齐 move_file 目标并隐藏命令参数，同时保持 read_file 摘要为空。
+    {
+        ToolRegistry tools;
+        tools.add({"read_file", "Read.", {{"path", ParameterType::String, "Path."}}},
+                  [](const ToolArguments&) { return "secret file body\nline2"; });
+        tools.add_write({"edit_file", "Edit.", {{"path", ParameterType::String, "Path."}}},
+                        [](const ToolArguments&, const auto&) { return "Applied 2 replacements.\nextra details"; });
+        tools.add_write({"move_file", "Move.",
+                         {{"from", ParameterType::String, "From."}, {"to", ParameterType::String, "To."}}},
+                        [](const ToolArguments&, const auto&) { return "Moved a.cpp to b.cpp."; });
+        tools.add_command({"run_command", "Run.", {{"command", ParameterType::String, "Cmd."}}},
+                          [](const ToolArguments&, const auto&) { return "Exit code: 0\nprivate stdout line"; });
+        Session session;
+        Agent agent(std::move(tools), [](const Turn& turn) -> ModelReply {
+            if (turn.steps.empty()) {
+                return {"", {{"t1", "read_file", {{"path", "a.cpp"}}},
+                             {"t2", "edit_file", {{"path", "a.cpp"}}},
+                             {"t3", "move_file", {{"from", "a.cpp"}, {"to", "b.cpp"}}},
+                             {"t4", "run_command", {{"command", "ctest --token private-value"}}}}, {}};
+            }
+            return {"done", {}, {}};
+        });
+        check(agent.ask(session, "work") == "done");
+        const auto traces = session.tool_traces(0);
+        check(traces.size() == 4);
+        check(traces[0].name == "read_file" && traces[0].target == "a.cpp" && traces[0].summary.empty());
+        check(traces[1].name == "edit_file" && traces[1].target == "a.cpp" &&
+              traces[1].summary == "Applied 2 replacements.");
+        check(traces[2].name == "move_file" && traces[2].target == "a.cpp -> b.cpp" &&
+              traces[2].summary == "Moved a.cpp to b.cpp.");
+        check(traces[3].name == "run_command" && traces[3].target == "ctest" &&
+              traces[3].summary == "Exit code: 0");
+    }
 }

@@ -11,28 +11,55 @@
 namespace mint {
 namespace {
 
-std::string single_line_bounded(std::string_view text, std::size_t max_bytes, bool first_line_only) {
-    auto cleaned = clean_output(text);
-    if (first_line_only) {
-        const auto start = cleaned.find_first_not_of(" \t\r\n");
-        if (start == cleaned.npos) return {};
-        const auto end = cleaned.find('\n', start);
-        cleaned = cleaned.substr(start, end == cleaned.npos ? cleaned.npos : end - start);
-    }
-    for (char& ch : cleaned) {
-        if (ch == '\r' || ch == '\n' || ch == '\t') ch = ' ';
-    }
-    return truncate_utf8(cleaned, max_bytes);
+std::string first_line(std::string_view text, std::size_t limit) {
+    const auto first = text.find_first_not_of(" \t\r\n");
+    if (first == text.npos) return {};
+    text.remove_prefix(first);
+    auto line = clean_output(text.substr(0, text.find_first_of("\r\n")));
+    std::replace(line.begin(), line.end(), '\t', ' ');
+    return truncate_utf8(line, limit);
 }
 
-std::string trace_target(const ToolArguments& args) {
-    for (const char* key : {"path", "command"}) {
-        const auto it = args.find(key);
-        if (it == args.end()) continue;
-        if (const auto* text = std::get_if<std::string>(&it->second))
-            return single_line_bounded(*text, 96, true);
+std::string trace_target(const ToolCall& call) {
+    const auto argument = [&](const char* key) -> const std::string* {
+        const auto it = call.arguments.find(key);
+        return it == call.arguments.end() ? nullptr : std::get_if<std::string>(&it->second);
+    };
+    // Persist local paths and executable names only. URLs, free-form queries and arguments can carry secrets.
+    // 只保留本地路径与程序名，避免保存可能含敏感内容的网址、自由查询和命令参数。
+    if (call.name.starts_with("mcp_")) return {};
+    if (const auto* path = argument("path")) {
+        const auto it = call.arguments.find("line");
+        if (it != call.arguments.end()) {
+            if (const auto* line = std::get_if<std::int64_t>(&it->second))
+                return first_line(*path + ":" + std::to_string(*line), 96);
+        }
+        return first_line(*path, 96);
+    }
+    if (call.name == "move_file") {
+        const auto* from = argument("from");
+        const auto* to = argument("to");
+        if (from && to) return first_line(*from + " -> " + *to, 96);
+    }
+    if (call.name == "run_command" || call.name == "start_job") {
+        if (const auto* cmd = argument("command")) {
+            const auto name = std::string_view(*cmd).substr(0, cmd->find_first_of(" \t\r\n"));
+            if (name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-.") == name.npos)
+                return first_line(name, 96);
+        }
     }
     return {};
+}
+
+// Keep concise first-line status digests only for built-in mutating and command tools.
+// 仅对内置写操作与命令工具记录精简的首行状态摘要，绝不持久化只读工具正文。
+std::string trace_summary(std::string_view tool_name, const ToolResult& result) {
+    if (tool_name != "edit_file" && tool_name != "apply_edits" && tool_name != "create_file" &&
+        tool_name != "delete_file" && tool_name != "move_file" && tool_name != "run_command" &&
+        tool_name != "start_job" && tool_name != "stop_job") {
+        return {};
+    }
+    return result.failed ? std::string{} : first_line(result.output, Session::max_trace_summary_bytes);
 }
 
 } // namespace（匿名命名空间）
@@ -89,13 +116,13 @@ void Agent::Execution::record(const ToolCall& call, const ToolResult& result) {
     if (!child_id && call.name != plan_tool && call.name != skill_tool &&
         call.name != delegation_tool().name &&
         traces.size() < Session::max_traces_per_exchange) {
-        // Persist only non-sensitive metadata (name, target, status) and never raw tool outputs.
-        // 仅持久化非敏感元数据（工具名、目标、状态），不保存原始工具输出内容。
+        // Persist only non-sensitive metadata (name, target, status, and concise status line for writes/commands).
+        // 仅持久化非敏感元数据（工具名、目标、状态，以及写/命令工具的首行状态摘要）。
         traces.push_back({
-            .name = single_line_bounded(call.name, 64, true),
-            .target = trace_target(call.arguments),
+            .name = first_line(call.name, 64),
+            .target = trace_target(call),
             .failed = result.failed,
-            .summary = {},
+            .summary = trace_summary(call.name, result),
         });
     }
     if (!child_id && options.post_tool && call.name != plan_tool)

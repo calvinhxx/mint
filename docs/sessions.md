@@ -34,7 +34,7 @@ Sessions are saved in plaintext. Anonymous chats live in memory until saved or f
 
 | Stored data | Contents |
 | --- | --- |
-| Chat JSON | Workspace path, endpoint tag, name, revision, completed pairs (`exchanges` stays strictly `{question, answer}`), optional top-level `tool_traces` metadata (`name`, `target`, `failed` only; no raw outputs or `delegate_task`), optional plan, summaries, provenance, and recovery pointers (no credentials, raw streams, or provider replay fields). |
+| Chat JSON | Workspace path, endpoint tag, name, revision, completed pairs (`exchanges` stays strictly `{question, answer}`), optional top-level `tool_traces` metadata (`name`, `target`, `failed`, `summary`). Targets omit command arguments, URLs and search queries. Successful built-in edits and commands can include a bounded first-line status. Traces omit delegation and clarification replies. Other fields include an optional plan, summaries, provenance, and recovery pointers (no credentials, raw streams, or provider replay fields). |
 | `.checkpoints` | Full before/after file bytes, file versions, and retired hunk IDs (never placed in chat JSON or model requests). |
 | `.edit` | Approved write intents, staged identities, and receipts for an interrupted turn. |
 
