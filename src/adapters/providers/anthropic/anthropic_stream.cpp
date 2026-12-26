@@ -160,9 +160,11 @@ void AnthropicStream::receive(std::string_view data) try {
         // Tool input can split anywhere. Publish no calls until the entire message completes.
         // 工具参数可能在任意位置分片。整条消息完成前不发布任何调用。
         if (!arguments_.empty()) {
-            auto input = Json::parse(arguments_);
-            if (!input.is_object()) malformed();
-            content.back()["input"] = std::move(input);
+            if (arguments_.find_first_not_of(" \t\r\n") != std::string::npos) {
+                auto input = Json::parse(arguments_);
+                if (!input.is_object()) malformed();
+                content.back()["input"] = std::move(input);
+            }
             arguments_.clear();
         }
         phase_ = Phase::Content;

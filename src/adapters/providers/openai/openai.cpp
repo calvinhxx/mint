@@ -100,8 +100,8 @@ ModelReply parse_response(const Json& response) {
     for (const auto& item : output) {
         const auto type = string_or(item, "type");
         if (type == "function_call") {
-            const auto args = Json::parse(item.at("arguments").get_ref<const std::string&>());
-            reply.calls.push_back({string_or(item, "call_id"), string_or(item, "name"), decode_arguments(args)});
+            const auto& raw_args = item.at("arguments").get_ref<const std::string&>();
+            reply.calls.push_back(decode_tool_call(string_or(item, "call_id"), string_or(item, "name"), raw_args));
         } else if (type == "message") {
             for (const auto& part : item.at("content")) {
                 const auto kind = string_or(part, "type");

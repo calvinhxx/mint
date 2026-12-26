@@ -124,11 +124,12 @@ ModelReply parse_response(const Json& response) {
             const auto& id = id_it->get_ref<const std::string&>();
             const auto& name = name_it->get_ref<const std::string&>();
             const auto& raw_args = args_it->get_ref<const std::string&>();
-            const auto parsed_args = Json::parse(raw_args);
-            reply.calls.push_back({id, name, decode_arguments(parsed_args)});
+            auto decoded = decode_tool_call(id, name, raw_args);
+            const bool empty_args = raw_args.find_first_not_of(" \t\r\n") == std::string::npos;
+            reply.calls.push_back(std::move(decoded));
             replay_calls.push_back({{"id", id},
                                     {"type", "function"},
-                                    {"function", {{"name", name}, {"arguments", raw_args}}}});
+                                    {"function", {{"name", name}, {"arguments", empty_args ? "{}" : raw_args}}}});
         }
     }
     if ((finish == "tool_calls" && reply.calls.empty()) ||

@@ -76,4 +76,13 @@ int main() {
     const auto& first = *std::get<ToolBox<ToolObject>>(entries.items[0]);
     check(std::get<std::string>(first.fields.at("label")) == "x");
     check(std::holds_alternative<std::nullptr_t>(first.fields.at("mode")));
+
+    // Empty arguments normalize to {}; malformed or non-object JSON fails closed by throwing.
+    // 空参数归一化为 {}；格式错误或非对象 JSON 按失败关闭策略抛错拒绝。
+    const auto empty_call = decode_tool_call("c1", "ping", "");
+    check(empty_call.id == "c1" && empty_call.name == "ping" && empty_call.arguments.empty());
+    const auto blank_call = decode_tool_call("c2", "ping", " \t\r\n ");
+    check(blank_call.arguments.empty());
+    mint::test::expect_error([] { static_cast<void>(decode_tool_call("c3", "ping", "{broken")); });
+    mint::test::expect_error([] { static_cast<void>(decode_tool_call("c4", "ping", "[1,2]")); });
 }

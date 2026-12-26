@@ -146,4 +146,20 @@ ToolArguments decode_arguments(const Json& args) {
     return arguments;
 }
 
+ToolCall decode_tool_call(std::string id, std::string name, std::string_view raw_json_arguments) {
+    // Treat empty or whitespace-only arguments as an empty object for compatible gateways.
+    // 兼容网关对无参工具可能返回空串或空白串，统一视为 {}。
+    if (raw_json_arguments.find_first_not_of(" \t\r\n") == std::string_view::npos)
+        return {std::move(id), std::move(name), {}};
+    Json parsed;
+    try {
+        parsed = Json::parse(raw_json_arguments);
+    } catch (const Json::exception&) {
+        // Avoid exposing raw argument bytes from parser diagnostics.
+        // 避免解析器诊断信息泄露原始工具参数字节。
+        throw std::runtime_error("Invalid JSON in tool call arguments");
+    }
+    return {std::move(id), std::move(name), decode_arguments(parsed)};
+}
+
 } // namespace mint（命名空间结束）
