@@ -3,7 +3,7 @@
 """
 
 from contextlib import contextmanager
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 import json
 import os
 from pathlib import Path
@@ -12,7 +12,7 @@ import tempfile
 import threading
 
 from support.cli import responses_env
-from support.loopback import serving
+from support.loopback import ThreadingHTTPServer, serving
 from support.responses import answer_body, call, completed
 
 if os.name == "nt":

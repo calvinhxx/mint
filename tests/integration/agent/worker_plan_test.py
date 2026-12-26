@@ -2,7 +2,6 @@
 核对明确请求完成的子任务计划步骤与文件合并验收结果保持一致。
 """
 
-from http.server import ThreadingHTTPServer
 import json
 from pathlib import Path
 from queue import Queue
@@ -11,7 +10,7 @@ import sys
 import tempfile
 
 from agent.durable_task_test import Endpoint, Task, investigate
-from support.loopback import serving
+from support.loopback import ThreadingHTTPServer, serving
 from support.responses import answer, call, completed
 
 

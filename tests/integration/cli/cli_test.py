@@ -3,11 +3,11 @@
 """
 
 import json
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler
 import subprocess
 
 from support.cli import responses_env, run_cli
-from support.loopback import MAX_RESPONSE, run_scripted, serving
+from support.loopback import MAX_RESPONSE, HTTPServer, run_scripted, serving
 from support.responses import (CALL, KEY, MESSAGE, REASONING, call, check_cached_prefix,
                                check_replay, check_request, completed)
 

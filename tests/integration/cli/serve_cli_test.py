@@ -2,7 +2,7 @@
 使用阻塞的模拟服务验证请求顺序、实时状态与取消。
 """
 
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 import json
 import os
 import queue
@@ -11,7 +11,7 @@ import threading
 import time
 
 from support.cli import responses_env
-from support.loopback import run_scripted, serving
+from support.loopback import ThreadingHTTPServer, run_scripted, serving
 from support.responses import answer_body, call, completed
 
 
@@ -241,9 +241,14 @@ def test_controls(mint, root, server):
             (200, answer_body("file-denied")),
         ]
         if has_shell:
-            approved = "echo 'check 中文'"
-            sleeping = ("New-Item child-ready -ItemType File; Start-Sleep -Seconds 20"
-                        if os.name == "nt" else ": > child-ready; /bin/sleep 20")
+            if os.name == "nt":
+                # Keep the approval and cancellation signals independent of PowerShell module loading.
+                # 让审批输出与取消信号不依赖 PowerShell 模块加载。
+                approved = "[Console]::WriteLine('check 中文')"
+                sleeping = "[IO.File]::WriteAllText('child-ready', ''); [Threading.Thread]::Sleep(20000)"
+            else:
+                approved = "echo 'check 中文'"
+                sleeping = ": > child-ready; /bin/sleep 20"
             app_srv.replies.extend([
                 completed(call("cmd1", "run_command", command="echo nope")),
                 (200, answer_body("denied-ok")),

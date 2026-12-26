@@ -2,12 +2,13 @@
 验证 --json 结构化 JSONL 事件流、错误处理以及隐私边界。
 """
 
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler
 import json
+import os
 import subprocess
 
 from support.cli import isolated_env, responses_env, run_cli
-from support.loopback import run_scripted, serving
+from support.loopback import HTTPServer, run_scripted, serving
 from support.responses import CALL, KEY, MESSAGE, REASONING, answer, answer_body, call, completed
 
 
@@ -263,13 +264,18 @@ def test_json_cli(mint, root, server):
         assert blocked.returncode != 0 and "unavailable" in json.loads(blocked.stdout)["error"], blocked
         return
 
-    ok_cmd = call("c1", "run_command", command="echo headless-ok")
+    # Exercise the shell without triggering cmdlet discovery in the isolated Windows environment.
+    # 在隔离的 Windows 环境中执行真实 Shell 命令，避免触发 cmdlet 查找。
+    command = "[Console]::WriteLine('headless-ok')" if os.name == "nt" else "echo headless-ok"
+    ok_cmd = call("c1", "run_command", command=command)
     deny_cmd = call("c2", "run_command", command="echo blocked now")
     yolo_res = run("--json", "--shell", "--yes", "run checks",
                    replies=[completed(ok_cmd, deny_cmd), answer("checked")], extra_env=perm_env)
     assert yolo_res.returncode == 0, yolo_res
-    cmd_inputs = json.dumps(server.calls[1][2]["input"])
-    assert "headless-ok" in cmd_inputs and "deny rule" in cmd_inputs
+    outputs = {item["call_id"]: item["output"] for item in server.calls[1][2]["input"]
+               if item.get("type") == "function_call_output"}
+    assert "Exit code: 0" in outputs["c1"] and "headless-ok" in outputs["c1"], outputs
+    assert "deny rule" in outputs["c2"], outputs
 
 
 if __name__ == "__main__":

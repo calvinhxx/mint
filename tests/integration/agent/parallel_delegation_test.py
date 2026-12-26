@@ -2,7 +2,7 @@
 用本地回环服务验证子代理并发请求、按序返回报告及失败取消。
 """
 
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 import json
 from pathlib import Path
 import subprocess
@@ -11,7 +11,7 @@ import tempfile
 import threading
 
 from support.cli import responses_env
-from support.loopback import serving
+from support.loopback import ThreadingHTTPServer, serving
 from support.responses import KEY, MESSAGE, REASONING, answer, call, check_replay, completed
 
 TASKS = ("private-left", "private-right")

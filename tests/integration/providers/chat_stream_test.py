@@ -3,7 +3,7 @@
 """
 
 from functools import partial
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 import json
 from pathlib import Path
 import subprocess
@@ -11,7 +11,7 @@ import sys
 import tempfile
 import threading
 
-from support.loopback import serving
+from support.loopback import ThreadingHTTPServer, serving
 from support.terminal import read_until, send_line, terminal, terminal_process
 
 

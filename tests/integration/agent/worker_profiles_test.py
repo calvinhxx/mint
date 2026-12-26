@@ -2,7 +2,6 @@
 通过实际命令行进程检查代理配置限制和跨进程报告复用。
 """
 
-from http.server import ThreadingHTTPServer
 import json
 from pathlib import Path
 from queue import Queue
@@ -10,7 +9,7 @@ import sys
 import tempfile
 
 from agent.durable_task_test import Endpoint, Task
-from support.loopback import serving
+from support.loopback import ThreadingHTTPServer, serving
 from support.responses import answer, call, completed
 
 

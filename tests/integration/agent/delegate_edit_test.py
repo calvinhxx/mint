@@ -2,7 +2,6 @@
 通过真实命令行进程验证并行草稿隔离、合并、审批和验收。
 """
 
-from http.server import ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
@@ -13,7 +12,7 @@ import tempfile
 import time
 
 from agent.durable_task_test import Endpoint, Task, investigate
-from support.loopback import serving
+from support.loopback import ThreadingHTTPServer, serving
 from support.responses import answer, call, completed
 
 
@@ -116,8 +115,11 @@ def interrupt_verification(task, tamper):
     # The signal is emitted by the actual check after every write has been published to the journal.
     # 所有写入均已记入日志后，由真实验收命令发出信号。
     if os.name == "nt":
+        # Resolve both markers in the same process directory without loading filesystem cmdlets.
+        # 两个标记均相对于同一个进程工作目录解析，避免加载文件系统 cmdlet。
         check = ("[IO.File]::AppendAllText('checking','x'); "
-                 "for ($i=0; $i -lt 150 -and !(Test-Path release); $i++) { Start-Sleep -Milliseconds 100 }")
+                 "for ($i=0; $i -lt 150 -and -not [IO.File]::Exists('release'); $i++) { "
+                 "[Threading.Thread]::Sleep(100) }")
     else:
         check = ("printf x >> checking; i=0; while [ ! -f release ] && [ $i -lt 150 ]; "
                  "do sleep 0.1; i=$((i+1)); done")

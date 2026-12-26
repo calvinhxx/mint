@@ -3,14 +3,27 @@
 """
 
 from contextlib import ExitStack, contextmanager
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer as _HTTPServer
 import json
 from pathlib import Path
+from socketserver import TCPServer, ThreadingMixIn
 import sys
 import tempfile
 import threading
 
 MAX_RESPONSE = 16 * 1024 * 1024
+
+
+class HTTPServer(_HTTPServer):
+    def server_bind(self):
+        # Use the bound loopback address directly to skip HTTPServer's synchronous reverse lookup.
+        # 直接使用绑定的回环地址，跳过 HTTPServer 的同步反向解析。
+        TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
+
+class ThreadingHTTPServer(ThreadingMixIn, HTTPServer):
+    daemon_threads = True
 
 
 class Endpoint(BaseHTTPRequestHandler):

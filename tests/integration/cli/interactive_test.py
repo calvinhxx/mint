@@ -3,7 +3,7 @@
 """
 
 from functools import partial
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 import json
 from pathlib import Path
 import signal
@@ -13,7 +13,7 @@ import tempfile
 import threading
 
 from support.cli import responses_env
-from support.loopback import serving
+from support.loopback import ThreadingHTTPServer, serving
 from support.responses import answer_body, call
 from support.terminal import read_until, send_line, terminal, terminal_process
 

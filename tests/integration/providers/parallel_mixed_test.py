@@ -2,12 +2,11 @@
 通过本地回环服务验证向两个不同协议的子代理并行委派任务。
 """
 
-from http.server import ThreadingHTTPServer
 import subprocess
 import threading
 
 from support.cli import isolated_env
-from support.loopback import HeaderEndpoint, run_scripted, serving
+from support.loopback import HeaderEndpoint, ThreadingHTTPServer, run_scripted, serving
 from support.messages import mixed_reply
 from support.responses import KEY, MESSAGE, REASONING, answer, call, check_replay, completed
 

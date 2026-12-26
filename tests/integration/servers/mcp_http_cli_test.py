@@ -3,11 +3,11 @@
 """
 
 from functools import partial
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 import json
 
 from support.cli import responses_env, run_cli
-from support.loopback import run_scripted, serving
+from support.loopback import ThreadingHTTPServer, run_scripted, serving
 from support.responses import MESSAGE, call, check_replay, completed
 
 

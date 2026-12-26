@@ -2,7 +2,7 @@
 若本地回环服务器的证书不受信任，应在发送 HTTP 请求前拒绝连接。
 """
 
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler
 import os
 from pathlib import Path
 import ssl
@@ -10,7 +10,7 @@ import subprocess
 import sys
 import tempfile
 
-from support.loopback import serving
+from support.loopback import HTTPServer, serving
 
 
 def test_untrusted_certificate(mint, openssl, root):
