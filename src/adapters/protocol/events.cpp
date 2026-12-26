@@ -1,4 +1,5 @@
 #include "protocol/events.h"
+#include "core/text.h"
 #include "protocol/request.h"
 #include "protocol/status.h"
 
@@ -136,96 +137,16 @@ std::string_view trim_ascii_ws(std::string_view text) noexcept {
     return text;
 }
 
-// Validate a UTF-8 code point starting at text.front() without depending on core/text.h.
-// 在不依赖 core/text.h 的前提下校验 text 首字节起的 UTF-8 码点长度。
-std::size_t utf8_unit_size(std::string_view text) noexcept {
-    const auto first = static_cast<unsigned char>(text.front());
-    if (first < 0x80) return 1;
-    if (first < 0xc2 || first > 0xf4) return 0;
-    const std::size_t size = first < 0xe0 ? 2 : first < 0xf0 ? 3 : 4;
-    if (text.size() < size) return 0;
-    const auto second = static_cast<unsigned char>(text[1]);
-    if ((first == 0xe0 && second < 0xa0) || (first == 0xed && second > 0x9f) ||
-        (first == 0xf0 && second < 0x90) || (first == 0xf4 && second > 0x8f)) {
-        return 0;
-    }
-    for (std::size_t i = 1; i < size; ++i) {
-        if ((static_cast<unsigned char>(text[i]) & 0xc0u) != 0x80u) return 0;
-    }
-    return size;
-}
-
-// Reject C1 controls, line separators, and bidi override code points.
-// 拒绝 C1 控制符、行分隔符及双向文本方向覆盖字符。
-bool is_unsafe_unicode_control(std::string_view unit) noexcept {
-    if (unit.size() == 2) {
-        const auto a = static_cast<unsigned char>(unit[0]);
-        const auto b = static_cast<unsigned char>(unit[1]);
-        return (a == 0xc2 && b >= 0x80 && b <= 0x9f) || (a == 0xd8 && b == 0x9c);
-    }
-    if (unit.size() == 3) {
-        const auto a = static_cast<unsigned char>(unit[0]);
-        const auto b = static_cast<unsigned char>(unit[1]);
-        const auto c = static_cast<unsigned char>(unit[2]);
-        if (a != 0xe2) return false;
-        if (b == 0x80 && (c == 0x8e || c == 0x8f || (c >= 0xa8 && c <= 0xae))) return true;
-        return b == 0x81 && c >= 0xa6 && c <= 0xa9;
-    }
-    return false;
-}
-
 // Sanitize hook text for display and truncate cleanly on a UTF-8 code point boundary.
 // 清洗钩子文本中的控制字符，并在 UTF-8 码点边界安全截断。
 std::string sanitize_hook_text(std::string_view input, std::size_t max_bytes, bool keep_newlines) {
-    input = trim_ascii_ws(input);
-    std::string out;
-    out.reserve(std::min(input.size(), max_bytes));
-    while (!input.empty()) {
-        const auto first = static_cast<unsigned char>(input.front());
-        if (first < 0x80) {
-            if (first == '\r') {
-                // Collapse CRLF into a single LF or space.
-                // 将 CRLF 折叠为单个换行符或空格。
-                if (input.size() > 1 && input[1] == '\n') {
-                    input.remove_prefix(1);
-                    continue;
-                }
-                if (out.size() + 1 > max_bytes) break;
-                out.push_back(keep_newlines ? '\n' : ' ');
-            } else if (first == '\n') {
-                if (out.size() + 1 > max_bytes) break;
-                out.push_back(keep_newlines ? '\n' : ' ');
-            } else if (first == '\t') {
-                if (out.size() + 1 > max_bytes) break;
-                out.push_back(keep_newlines ? '\t' : ' ');
-            } else if (first < 0x20 || first == 0x7f) {
-                if (out.size() + 1 > max_bytes) break;
-                out.push_back('?');
-            } else {
-                if (out.size() + 1 > max_bytes) break;
-                out.push_back(static_cast<char>(first));
-            }
-            input.remove_prefix(1);
-            continue;
+    auto cleaned = clean_output(trim_ascii_ws(input));
+    if (!keep_newlines) {
+        for (char& ch : cleaned) {
+            if (ch == '\n' || ch == '\t') ch = ' ';
         }
-        const auto size = utf8_unit_size(input);
-        if (!size) {
-            if (out.size() + 1 > max_bytes) break;
-            out.push_back('?');
-            input.remove_prefix(1);
-            continue;
-        }
-        const auto unit = input.substr(0, size);
-        if (is_unsafe_unicode_control(unit)) {
-            if (out.size() + 1 > max_bytes) break;
-            out.push_back('?');
-        } else {
-            if (out.size() + size > max_bytes) break;
-            out.append(unit);
-        }
-        input.remove_prefix(size);
     }
-    return out;
+    return truncate_utf8(cleaned, max_bytes);
 }
 
 } // namespace（匿名命名空间）
@@ -540,6 +461,18 @@ std::string format_json_ok(std::string_view method, std::optional<std::size_t> e
     out["method"] = method;
     if (exchanges) out["exchanges"] = *exchanges;
     if (rewound) out["rewound"] = *rewound;
+    return encode(out);
+}
+
+std::string format_agents_json(const std::vector<AgentProfile>& profiles, std::string_view request_id) {
+    auto out = record("agents", request_id);
+    auto list = Json::array();
+    for (const auto& profile : profiles) {
+        list.push_back({{"name", clean_output(profile.name)},
+                        {"source", clean_output(profile.source)},
+                        {"description", clean_output(profile.description)}});
+    }
+    out["agents"] = std::move(list);
     return encode(out);
 }
 

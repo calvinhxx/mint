@@ -8,6 +8,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace mint {
 
@@ -63,5 +64,8 @@ std::string format_json_approval_request(std::string_view approval_id, std::stri
 std::string format_json_ok(std::string_view method, std::optional<std::size_t> exchanges = std::nullopt,
                            std::optional<std::size_t> rewound = std::nullopt,
                            std::string_view request_id = {});
+// Serialize discovered custom agent metadata without file paths, bodies, or secrets.
+// 序列化已发现的自定义代理元信息，不包含文件路径、指令正文或敏感信息。
+std::string format_agents_json(const std::vector<AgentProfile>& profiles, std::string_view request_id = {});
 
 } // namespace mint（命名空间结束）

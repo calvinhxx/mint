@@ -257,4 +257,13 @@ int main() {
           R"({"jsonrpc":"2.0","id":"7","error":{"code":-32600,"message":"bad\u007fmsg"}})");
     check(format_jsonrpc_error("", -32603, "boom") ==
           R"({"jsonrpc":"2.0","id":null,"error":{"code":-32603,"message":"boom"}})");
+
+    // Verify format_agents_json serializes sanitized metadata with DEL/control stripping.
+    // 校验 format_agents_json 序列化清洗后的代理元信息并过滤控制字符与 DEL。
+    const std::vector<AgentProfile> agents{
+        {.name = "reviewer", .source = "project", .description = "Check\x7f" "code"},
+    };
+    const auto agents_json = format_agents_json(agents, "req-a");
+    check(agents_json ==
+          R"({"schema_version":1,"request_id":"req-a","type":"agents","agents":[{"name":"reviewer","source":"project","description":"Check?code"}]})");
 }

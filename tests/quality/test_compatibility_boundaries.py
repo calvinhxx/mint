@@ -147,6 +147,7 @@ class CompatibilityTest(unittest.TestCase):
             ("cli/serve.cpp", '#include "protocol/request.h"'),
             ("cli/include/cli/json_events.h", '#include "protocol/events.h"'),
             ("adapters/protocol/include/protocol/events.h", '#include "runtime/result.h"'),
+            ("adapters/protocol/events.cpp", '#include "core/text.h"'),
             ("adapters/protocol/request.cpp", "#include <nlohmann/json.hpp>"),
             ("cli/output/catalog.cpp", '#include "inference/usage.h"'),
             ("adapters/mcp/mcp_client.cpp", '#include "tools/tool_registry.h"\n#include <nlohmann/json.hpp>'),

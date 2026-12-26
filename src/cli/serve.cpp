@@ -36,52 +36,6 @@ std::string wrap_error(const Request& req, std::string_view message, int code = 
     return req.jsonrpc ? format_jsonrpc_error(req.id, code, message) : format_json_error(message, req.id);
 }
 
-std::string json_escape(std::string_view text) {
-    std::string out;
-    out.reserve(text.size() + 2);
-    out.push_back('"');
-    static constexpr char hex[] = "0123456789abcdef";
-    for (const unsigned char ch : text) {
-        switch (ch) {
-        case '"': out += "\\\""; break;
-        case '\\': out += "\\\\"; break;
-        case '\b': out += "\\b"; break;
-        case '\f': out += "\\f"; break;
-        case '\n': out += "\\n"; break;
-        case '\r': out += "\\r"; break;
-        case '\t': out += "\\t"; break;
-        default:
-            if (ch < 0x20 || ch == 0x7f) {
-                out += "\\u00";
-                out.push_back(hex[(ch >> 4) & 0x0f]);
-                out.push_back(hex[ch & 0x0f]);
-            } else {
-                out.push_back(static_cast<char>(ch));
-            }
-            break;
-        }
-    }
-    out.push_back('"');
-    return out;
-}
-
-// Serialize discovered agent metadata without file paths, instructions body, or secrets.
-// 序列化已发现的代理元信息，不包含文件路径、指令正文或敏感信息。
-std::string format_agents_json(const std::vector<AgentProfile>& profiles, std::string_view request_id) {
-    std::string out = "{\"schema_version\":" + std::to_string(protocol::schema_version);
-    if (!request_id.empty()) out += ",\"request_id\":" + json_escape(request_id);
-    out += ",\"type\":\"agents\",\"agents\":[";
-    for (std::size_t i = 0; i < profiles.size(); ++i) {
-        if (i) out.push_back(',');
-        out += "{\"name\":" + json_escape(clean_output(profiles[i].name));
-        out += ",\"source\":" + json_escape(clean_output(profiles[i].source));
-        out += ",\"description\":" + json_escape(clean_output(profiles[i].description));
-        out.push_back('}');
-    }
-    out += "]}";
-    return out;
-}
-
 std::string_view approval_kind_name(console::Approval kind) noexcept {
     switch (kind) {
     case console::Approval::Edit: return "edit";

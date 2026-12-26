@@ -176,7 +176,7 @@ def include_error(path: str, header: str, quoted: bool = False) -> str | None:
     if module == "cli" and public and target == "protocol" and name != "protocol/events.h":
         return "dependency: keep the server request parser out of public CLI headers"
     if module == "protocol" and target in {"core", "runtime"} and name not in {
-            "core/agent_profile.h", "core/tool.h", "runtime/event.h", "runtime/result.h"}:
+            "core/agent_profile.h", "core/text.h", "core/tool.h", "runtime/event.h", "runtime/result.h"}:
         return "dependency: the protocol adapter consumes data, not a live runtime"
     if module == "app":
         if target == "cli" and name.partition("/")[2].partition("/")[0] in INTERNALS["cli"]:
