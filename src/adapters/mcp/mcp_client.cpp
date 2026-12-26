@@ -19,16 +19,82 @@ using Json = nlohmann::json;
 constexpr std::size_t max_list_pages = 8;
 constexpr std::size_t max_wildcard_tools = 64;
 
+bool sensitive_field(std::string_view key) {
+    std::string name;
+    for (char ch : key) {
+        if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+        if ((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9')) name += ch;
+    }
+    if (name == "key" || name == "auth" || name == "pwd") return true;
+    for (const auto* word : {"password", "passwd", "passphrase", "secret", "token", "apikey", "accesskey",
+                             "privatekey", "credential", "authorization", "bearer", "cookie", "sessionid"})
+        if (name.find(word) != name.npos) return true;
+    return false;
+}
+
+std::string format_arg_value(const ToolValue& value, int depth);
+
+std::string format_arg_field(const std::string& key, const ToolValue& value, int depth) {
+    const auto label = valid_identifier(key) ? key : Json(truncate_utf8(key, 60, "...")).dump();
+    // Mask the entire field before formatting any nested values.
+    // 格式化嵌套值前先对整个敏感字段脱敏。
+    return label + "=" + (sensitive_field(key) ? "[redacted]" : format_arg_value(value, depth));
+}
+
+std::string format_arg_value(const ToolValue& value, int depth) {
+    if (const auto* str = std::get_if<std::string>(&value))
+        return Json(clean_output(truncate_utf8(*str, 60, "..."))).dump();
+    if (const auto* num = std::get_if<std::int64_t>(&value)) return std::to_string(*num);
+    if (const auto* fp = std::get_if<double>(&value)) return std::to_string(*fp);
+    if (const auto* flag = std::get_if<bool>(&value)) return *flag ? "true" : "false";
+    if (std::holds_alternative<std::nullptr_t>(value)) return "null";
+    if (const auto* arr = std::get_if<ToolBox<ToolArray>>(&value)) {
+        if (!arr->get()) return "[]";
+        if (depth >= 2 || arr->get()->items.size() > 3)
+            return "[" + std::to_string(arr->get()->items.size()) + " items]";
+        std::string out = "[";
+        bool first = true;
+        for (const auto& item : arr->get()->items) {
+            if (!first) out += ", ";
+            out += format_arg_value(item, depth + 1);
+            first = false;
+        }
+        out += "]";
+        return out;
+    }
+    if (const auto* obj = std::get_if<ToolBox<ToolObject>>(&value)) {
+        if (!obj->get()) return "{}";
+        if (depth >= 2) return "{...}";
+        std::string out = "{";
+        bool first = true;
+        for (const auto& [k, v] : obj->get()->fields) {
+            if (!first) out += ", ";
+            out += format_arg_field(k, v, depth + 1);
+            first = false;
+            if (out.size() >= 120) {
+                out += ", ...";
+                break;
+            }
+        }
+        out += "}";
+        return out;
+    }
+    return "?";
+}
+
 std::string format_approval_preview(const std::string& original_name, const ToolArguments& args) {
+    // Include sanitized, bounded argument values so users can verify what an MCP write tool will do.
+    // 展示脱敏并限长后的参数值，方便用户在审批 MCP 写入工具前核实操作内容。
     std::string out = original_name + "(";
     bool first = true;
-    for (const auto& [key, _] : args) {
+    for (const auto& [key, val] : args) {
         if (!first) out += ", ";
-        out += key;
+        out += format_arg_field(key, val, 0);
         first = false;
+        if (out.size() >= 300) break;
     }
     out += ")";
-    return truncate_utf8(clean_output(out), 160);
+    return truncate_utf8(clean_output(out), 300, "...");
 }
 
 std::string format_resources_list(const Json& res, std::size_t max_bytes) {

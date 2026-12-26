@@ -224,11 +224,13 @@ int main(int argc, char** argv) {
 
     for (bool allow : {false, true}) {
         std::string approved_tool;
+        std::string approved_preview;
         mint::McpServerConfig cfg;
         cfg.command = {self, "--mock-mcp-server"};
         cfg.allowed_tools = {"*"};
-        cfg.approve_tool = [&](std::string_view tool, std::string_view) {
+        cfg.approve_tool = [&](std::string_view tool, std::string_view preview) {
             approved_tool = std::string(tool);
+            approved_preview = std::string(preview);
             return allow;
         };
         auto client = mint::McpClient::connect(cfg);
@@ -236,6 +238,9 @@ int main(int argc, char** argv) {
         static_cast<void>(client->register_tools(registry));
         const auto res = registry.execute({"w2", "mcp_write_item", write_args});
         check(approved_tool == "mcp_write_item", "approve_tool was not invoked with tool name");
+        check(approved_preview.find("multi=\"abc\"") != std::string::npos &&
+              approved_preview.find("v=7") != std::string::npos,
+              "Approval preview should include sanitized argument values: " + approved_preview);
         if (allow) {
             check(!res.failed && res.output == "called", "Approved MCP write tool should succeed");
         } else {
