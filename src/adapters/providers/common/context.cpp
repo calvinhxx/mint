@@ -481,7 +481,7 @@ std::string reserve_and_finalize(Json& body, Json& input,
     if (measure && !before.unconfirmed)
         store_prefix.emplace(codec.api(), std::string(base_url), std::move(body), bytes.size(), before,
                              turn.steps.size(), turn.subagent, turn.subagent_id);
-    return std::move(bytes);
+    return bytes;
 }
 
 } // namespace（匿名命名空间）
