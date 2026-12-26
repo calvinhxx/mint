@@ -942,4 +942,58 @@ int main() {
             .max_steps = 1}}};
         check(agent.ask(session, "with profile", profiled) == "profiled done" && child_requests == 1);
     }
+
+    // Verify dynamic build_instructions and read_files follow live allow_write_tools / allow_command_tools toggles.
+    // 验证动态 build_instructions 与 read_files 随每轮 allow_write_tools / allow_command_tools 切换同步更新。
+    {
+        ToolRegistry tools;
+        tools.add({"read_file", "Read a file.", {{"path", ParameterType::String, "Path."}}},
+                  [](const ToolArguments&) { return "body"; });
+        tools.add_write({"edit_file", "Edit a file.", {{"path", ParameterType::String, "Path."}}},
+                        [](const ToolArguments&, const auto&) { return "edited"; });
+        tools.add_command({"run_command", "Run a command.", {{"command", ParameterType::String, "Cmd."}}},
+                          [](const ToolArguments&, const auto&) { return "ran"; });
+        AgentConfig config;
+        config.planning = true;
+        config.build_instructions = [](bool allow_write, bool allow_command) -> std::string {
+            return std::string("caps:write=") + (allow_write ? "on" : "off") +
+                   ",cmd=" + (allow_command ? "on" : "off") + ".";
+        };
+        Session session;
+        Agent agent(std::move(tools), [](const Turn& turn) -> ModelReply {
+            const bool has_read_files =
+                std::ranges::find(turn.tools, "read_files", &ToolSpec::name) != turn.tools.end();
+            const bool has_edit =
+                std::ranges::find(turn.tools, "edit_file", &ToolSpec::name) != turn.tools.end();
+            const bool has_cmd =
+                std::ranges::find(turn.tools, "run_command", &ToolSpec::name) != turn.tools.end();
+            const auto& prompt = turn.messages.back().content;
+            if (prompt == "readonly") {
+                check(turn.instructions.find("caps:write=off,cmd=off.") != std::string::npos);
+                check(turn.instructions.find("update_plan") != std::string::npos);
+                check(!has_edit && !has_cmd && !has_read_files);
+                // A stale model response must not be able to invoke a disabled handler.
+                // 过期的模型响应也不能调用已停用的处理器。
+                if (turn.steps.empty())
+                    return {"", {{"disabled-edit", "edit_file", {{"path", "a"}}},
+                                 {"disabled-command", "run_command", {{"command", "test"}}}}, {}};
+                const auto& results = turn.steps.back().results;
+                check(results.size() == 2 && results[0].failed && results[1].failed);
+            } else if (prompt == "edit-enabled") {
+                check(turn.instructions.find("caps:write=on,cmd=off.") != std::string::npos);
+                check(has_edit && !has_cmd && has_read_files);
+            } else if (prompt == "both-enabled") {
+                check(turn.instructions.find("caps:write=on,cmd=on.") != std::string::npos);
+                check(has_edit && has_cmd && has_read_files);
+            }
+            return {"ok", {}, {}};
+        }, {}, std::move(config));
+
+        TurnOptions ro{.allow_write_tools = false, .allow_command_tools = false};
+        check(agent.ask(session, "readonly", ro) == "ok");
+        TurnOptions edit_only{.allow_write_tools = true, .allow_command_tools = false};
+        check(agent.ask(session, "edit-enabled", edit_only) == "ok");
+        TurnOptions both{.allow_write_tools = true, .allow_command_tools = true};
+        check(agent.ask(session, "both-enabled", both) == "ok");
+    }
 }

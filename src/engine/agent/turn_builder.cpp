@@ -131,7 +131,8 @@ Agent::Execution::Execution(const Agent& owner, Session& chat, const TurnOptions
       child_id(child), parallel(paired), group_start(start), group_size(size), slot(index),
       plan_only(opts.plan_only(chat)),
       verify_answer(config.verification && !plan_only),
-      batch_reads(config.batch_reads && !plan_only && config.max_calls - counts.calls >= 2),
+      batch_reads(!plan_only && owner.can_batch_reads_ && config.max_calls - counts.calls >= 2 &&
+                  (config.build_instructions ? opts.allow_write_tools || verify_answer : config.batch_reads)),
       research(plan_only || counts.edits ? std::optional(owner.tools_.delegated_reads()) : std::nullopt),
       available(research ? *research : owner.tools_) {
     cache.action_attempted = events.action_attempted;
@@ -176,7 +177,11 @@ Turn Agent::Execution::build_turn(const std::string& question) {
         const auto span = session.tool_traces(i);
         history_traces.emplace_back(span.begin(), span.end());
     }
-    Turn turn{.instructions = config.instructions,
+    std::string base_instructions = config.build_instructions
+        ? config.build_instructions(!plan_only && options.allow_write_tools,
+                                    !plan_only && options.allow_command_tools) + config.instructions
+        : config.instructions;
+    Turn turn{.instructions = std::move(base_instructions),
               .tools = available.describe(),
               .messages = {history.begin(), history.end()},
               .steps = {},

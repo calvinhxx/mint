@@ -140,6 +140,11 @@ void Agent::Execution::dispatch(Turn& turn, ProjectContext& project, ModelReply 
         record(call, result);
         if (result.publication_uncertain) throw PublicationUncertain{};
     };
+    // Use the same effective tool list for single calls, pre-hooks and parallel reads.
+    // 单个调用、前置钩子和并行读取共用同一份本轮有效工具列表。
+    const auto exposed = [&](const ToolCall& call) {
+        return std::ranges::find(turn.tools, call.name, &ToolSpec::name) != turn.tools.end();
+    };
     const ToolCall* const base_calls = pending.data();
     std::map<std::size_t, std::optional<std::string>> pre_tool_results;
     while (!pending.empty()) {
@@ -157,6 +162,12 @@ void Agent::Execution::dispatch(Turn& turn, ProjectContext& project, ModelReply 
             return;
         }
         const auto& call = pending.front();
+        if (!exposed(call)) {
+            start(call);
+            finish(call, {call.id, "Unknown tool", true});
+            pending = pending.subspan(1);
+            continue;
+        }
         const bool hooked = !child_id && options.pre_tool;
         // Cache hook decisions per expanded call index because read_files leaves share one call.id.
         // 按展开后的调用索引缓存钩子结果，因为 read_files 的子项共享同一个 call.id。
@@ -173,18 +184,9 @@ void Agent::Execution::dispatch(Turn& turn, ProjectContext& project, ModelReply 
         std::vector<ToolResult> batch;
         const bool delegate = config.delegation && !plan_only && call.name == delegation_tool().name;
         if (width > 1 && !delegate) {
-            const bool restricted = options.active_agent && !options.active_agent->tools.empty();
-            std::size_t allowed = width;
-            if (hooked || restricted) {
-                allowed = 0;
-                while (allowed < width && available.can_parallel(pending[allowed].name)) {
-                    if (restricted &&
-                        std::ranges::find(turn.tools, pending[allowed].name, &ToolSpec::name) == turn.tools.end())
-                        break;
-                    if (hooked && check_pre_tool(pending[allowed])) break;
-                    ++allowed;
-                }
-            }
+            std::size_t allowed = 0;
+            while (allowed < width && available.can_parallel(pending[allowed].name) &&
+                   exposed(pending[allowed]) && !check_pre_tool(pending[allowed])) ++allowed;
             if (allowed > 1) {
                 batch = available.parallel_reads(pending.first(allowed), cache, turn.cancelled,
                     [&](std::size_t count, std::size_t workers) {
@@ -228,13 +230,8 @@ void Agent::Execution::dispatch(Turn& turn, ProjectContext& project, ModelReply 
         }
         const bool is_local = (config.planning && call.name == plan_tool) ||
                               (!child_id && options.load_skill && call.name == skill_tool);
-        const bool active_tool_disallowed =
-            options.active_agent && !options.active_agent->tools.empty() && !is_local &&
-            std::ranges::find(turn.tools, call.name, &ToolSpec::name) == turn.tools.end();
         const auto& registry = is_local ? local : available;
-        if (active_tool_disallowed)
-            finish(call, {call.id, "Tool is not allowed for active agent profile: " + call.name, true});
-        else if (batch_reads && call.name == read_files_spec().name)
+        if (batch_reads && call.name == read_files_spec().name)
             finish(call, {call.id, "Expected paths as an array of 1 to 8 strings.", true});
         else if (auto blocked = project.before_write(call)) finish(call, std::move(*blocked));
         else finish(call, registry.execute(call, &cache, turn.cancelled));

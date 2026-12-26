@@ -176,6 +176,7 @@ private:
     AgentEvents events_;
     AgentConfig config_;
     AgentBackends backends_;
+    bool can_batch_reads_ = false;
 };
 
 } // namespace mint（命名空间结束）

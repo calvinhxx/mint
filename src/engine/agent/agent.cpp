@@ -25,12 +25,11 @@ Agent::Agent(ToolRegistry tools, Model model, AgentEvents events, AgentConfig co
     if (backends_[1] && !config_.parallel_subagents)
         throw std::invalid_argument("A second backend requires two delegation slots.");
     const auto specs = tools_.describe();
-    if (config_.batch_reads) {
-        const auto read = std::ranges::find(specs, "read_file", &ToolSpec::name);
-        if (read == specs.end() || read->access != ToolAccess::ReadOnly ||
-            std::ranges::find(specs, read_files_spec().name, &ToolSpec::name) != specs.end())
-            throw std::invalid_argument("Batch reads require a read-only read_file and an unused read_files name.");
-    }
+    const auto read_spec = std::ranges::find(specs, "read_file", &ToolSpec::name);
+    can_batch_reads_ = read_spec != specs.end() && read_spec->access == ToolAccess::ReadOnly &&
+                       std::ranges::find(specs, read_files_spec().name, &ToolSpec::name) == specs.end();
+    if (config_.batch_reads && !can_batch_reads_)
+        throw std::invalid_argument("Batch reads require a read-only read_file and an unused read_files name.");
     if (config_.verification) {
         const auto& check = *config_.verification;
         const auto tool = std::ranges::find(specs, check.name, &ToolSpec::name);
@@ -81,9 +80,13 @@ std::string Agent::ask(Session& session, std::string question, const TurnOptions
     if (options.mode == TaskMode::Continue && !session.paused())
         throw std::runtime_error("No interrupted task.");
     const bool planning = options.plan_only(session);
+    if (!planning && config_.verification && !options.allow_command_tools)
+        throw std::runtime_error("Verification requires shell permission. Enable shell before continuing.");
     if (!planning) preflight_backends(options.cancelled);
     Counts counts;
     if (!planning && config_.worker_edits) {
+        if (!options.allow_write_tools)
+            throw std::runtime_error("Worker edits require edit permission. Enable editing before continuing.");
         counts.edits = config_.worker_edits();
         if (!counts.edits) throw std::runtime_error("Worker edit workspace unavailable.");
     }

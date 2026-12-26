@@ -4,6 +4,7 @@
 #include "tools/worker_edits.h"
 
 #include <cstddef>
+#include <functional>
 #include <optional>
 #include <string>
 
@@ -32,6 +33,9 @@ struct AgentConfig {
     // A factory keeps private file drafts out of shared agent configuration and subsequent turns.
     // 每轮由工厂创建私有文件草稿，避免将其带入共享配置或后续轮次。
     WorkerEditFactory worker_edits{};
+    // The dynamic capability prefix precedes static instructions, schema and engine guidance.
+    // 动态能力前缀放在静态指令、输出格式和引擎提示之前。
+    std::function<std::string(bool allow_write_tools, bool allow_command_tools)> build_instructions{};
 };
 
 } // namespace mint（命名空间结束）
