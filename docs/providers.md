@@ -188,7 +188,7 @@ Run `/connect PROVIDER keychain` for `openai`, `google` or `anthropic` on the of
 
 The editor and history never receive this input. Keep keys out of slash command arguments and configuration files.
 
-Mint records only provider names in `keychain_providers` in the user configuration. Restart to enable this source. Explicit environment variables take precedence. Credential lookup is opt-in and restricted to the matching official URL. Other endpoints and separate worker credentials use their own environment settings. Run `/disconnect PROVIDER keychain` to delete the stored credential and remove the provider from `keychain_providers`.
+Mint records only provider names in `keychain_providers` in the user configuration and updates the in-memory provider catalog immediately, so `/connect PROVIDER keychain` and `/disconnect PROVIDER keychain` take effect without restarting Mint. Explicit environment variables take precedence. Credential lookup is opt-in and restricted to the matching official URL. Other endpoints and separate worker credentials use their own environment settings.
 
 ## Diagnostics and timeouts
 

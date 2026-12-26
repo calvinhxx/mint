@@ -56,6 +56,18 @@ void session_key_scope() {
     route.key.session = keys;
     keys->values.emplace("OPENAI_API_KEY", "session-placeholder");
     check(api_key(route.key) == "session-placeholder" && !route.key.can_import());
+    // Existing key sources must follow changes without reading an actual credential.
+    // 已创建的密钥来源应同步反映开关变化，测试期间不读取真实凭据。
+    const auto existing = route.key;
+    keys->keychain_providers = {"openai"};
+    check(existing.uses_keychain() && !existing.can_import());
+    key.set("override-placeholder");
+    check(!existing.uses_keychain() && api_key(existing) == "override-placeholder");
+    key.set();
+    auto enrolled = route.key;
+    enrolled.keychain = true;
+    keys->keychain_providers.clear();
+    check(!enrolled.uses_keychain() && api_key(enrolled) == "session-placeholder");
     auto child = routes::child_route(choice, defaults, route);
     check(child.key.official_provider.empty() && !child.key.session);
     check(test::expect_error([&] { api_key(child.key); }).find("MINT_SUBAGENT_API_KEY") != std::string::npos);

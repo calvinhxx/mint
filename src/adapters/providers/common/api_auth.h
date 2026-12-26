@@ -15,6 +15,9 @@ namespace mint {
 // 仅在轮次之间由交互式命令载入密钥，存储范围限于当前模型注册表。
 struct SessionKeys {
     std::map<std::string, std::string> values;
+    // Live enrollment is shared by the registry and every already-configured official route.
+    // 注册表和已配置的官方路由共享实时凭据存储开关。
+    std::vector<std::string> keychain_providers;
 };
 
 struct UserKeyAvailable : std::runtime_error {

@@ -235,7 +235,7 @@ def multiple_providers(mint, root, server, base):
         providers = send("/providers")
         assert "openai" in providers and "google" in providers and "Gemini" in providers
         assert "catalog=unchecked" in providers and "HEAD=unchecked" in providers
-        assert "requires macOS and an official" in send("/connect google keychain")
+        assert "System credential store requires an official" in send("/connect google keychain")
         assert "ANTHROPIC_API_KEY" in providers and "127.0.0.1" not in providers
         assert "GEMINI_API_KEY" in send("/connect google")
         assert "Never paste keys" in send("/connect google input")

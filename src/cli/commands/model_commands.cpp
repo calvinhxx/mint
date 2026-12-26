@@ -93,7 +93,7 @@ std::string ModelController::current_provider() const {
     return active_provider(registry_.providers(models_.primary), models_.primary);
 }
 
-void ModelController::providers_command(std::string_view argument, bool setup) const {
+void ModelController::providers_command(std::string_view argument, bool setup) {
     if (!setup && !argument.empty()) throw std::runtime_error("Use /providers without arguments.");
     const auto providers = registry_.providers(models_.primary);
     print(stderr, "Providers  (local configuration only, no network check)\n");
@@ -114,7 +114,7 @@ void ModelController::providers_command(std::string_view argument, bool setup) c
         }
         if (action == "keychain") {
             if (!item->keychain_supported || !host_.preferences.store_provider_key || !host_.preferences.change_model_preference)
-                throw std::runtime_error("Mint Keychain requires macOS and an official OpenAI, Anthropic or Google endpoint.");
+                throw std::runtime_error("System credential store requires an official OpenAI, Anthropic or Google endpoint.");
             const auto store_name = host_.preferences.keychain_name.empty()
                                         ? std::string("system credential store")
                                         : host_.preferences.keychain_name;
@@ -127,8 +127,9 @@ void ModelController::providers_command(std::string_view argument, bool setup) c
                 return;
             }
             print(stderr, "Key saved to " + store_name + ".\n");
+            set_keychain_provider(name, true);
             host_.preferences.change_model_preference("keychain", name, {});
-            print(stderr, "Restart Mint to enable this key. Environment variables take precedence.\n");
+            print(stderr, "Key enabled for this session and future launches. Environment variables take precedence.\n");
             return;
         }
         print(stderr, label(*item) + "  " + (item->issue.empty() ? "configured" : item->issue) + "\n" +

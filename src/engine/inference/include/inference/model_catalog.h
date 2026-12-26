@@ -86,6 +86,9 @@ public:
     virtual ~ModelService() = default;
     virtual std::vector<ProviderStatus> providers(const ModelChoice&) const { return {}; }
     virtual bool import_user_key(std::string_view) { return false; }
+    // Enable or disable system credential store lookup for an official provider without restarting.
+    // 无需重启进程，即时启用或关闭指定官方服务商的系统凭据存储查找。
+    virtual void set_keychain_provider(std::string_view, bool) {}
     virtual std::vector<std::string> favorite_models() const { return {}; }
     virtual ModelCatalog local_catalog(const ModelChoice&) const { return {}; }
     virtual ModelCatalog discover(const ModelChoice& choice, bool refresh,

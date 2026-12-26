@@ -103,7 +103,7 @@ ModelProfile resolve_profile(const routes::Route& route, const ModelRegistry& re
 }
 
 KeySource bind_key(KeySource key, const std::shared_ptr<SessionKeys>& keys) {
-    if (!key.official_provider.empty() && !key.keychain) key.session = keys;
+    if (!key.official_provider.empty()) key.session = keys;
     return key;
 }
 
@@ -129,6 +129,18 @@ bool ModelRegistry::import_user_key(std::string_view name) {
     if (!key.can_import()) return false;
     session_keys_->values.emplace(key.variable, platform::read_user_environment_key(key.variable));
     return true;
+}
+
+void ModelRegistry::set_keychain_provider(std::string_view provider, bool enabled) {
+    // Update the in-memory keychain list so newly stored or removed keys take effect immediately.
+    // 即时更新内存中的凭据服务商列表，使刚保存或删除的密钥无需重启即可生效。
+    auto& providers = session_keys_->keychain_providers;
+    if (enabled) {
+        if (std::ranges::find(providers, provider) == providers.end())
+            providers.emplace_back(provider);
+    } else {
+        std::erase(providers, provider);
+    }
 }
 
 std::vector<ProviderStatus> ModelRegistry::providers(const ModelChoice& active) const {

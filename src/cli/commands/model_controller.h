@@ -30,7 +30,12 @@ public:
     ReasoningEffort effort() const noexcept { return effort_; }
     std::string model_label() const;
     bool models_command(std::string_view argument);
-    void providers_command(std::string_view argument, bool setup) const;
+    void providers_command(std::string_view argument, bool setup);
+    void set_keychain_provider(std::string_view provider, bool enabled) {
+        registry_.set_keychain_provider(provider, enabled);
+        catalogs_.erase(std::string(provider));
+        last_probe_.erase(std::string(provider));
+    }
     void doctor_command(std::string_view argument);
 
 private:

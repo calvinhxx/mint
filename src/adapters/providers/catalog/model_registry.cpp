@@ -25,6 +25,7 @@ void fill_limits(std::optional<std::uint64_t>& target, std::optional<std::uint64
 
 ModelRegistry::ModelRegistry(UserConfig defaults)
     : defaults_(std::move(defaults)), session_keys_(std::make_shared<SessionKeys>()) {
+    session_keys_->keychain_providers = defaults_.keychain_providers;
     const auto setting = platform::environment_path("MINT_MODELS_DEV").value_or(std::filesystem::path{});
     disabled_ = setting == "off";
     if (disabled_) {

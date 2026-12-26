@@ -58,6 +58,7 @@ Conversation::CommandEffect Conversation::dispatch_command(std::string_view comm
                                ? std::string("system credential store")
                                : host_.preferences.keychain_name;
         host_.preferences.delete_provider_key(provider);
+        models_->set_keychain_provider(provider, false);
         host_.preferences.change_model_preference("unkeychain", provider, {});
         print(stderr, "Removed " + std::string(provider) + " API key from " + store + ".\n");
         break;

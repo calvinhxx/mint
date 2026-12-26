@@ -38,7 +38,7 @@ Windows 用户环境变量刚设置好，已打开的终端可能还没继承。
 
 输入 `/reasoning` 可以单独调整强度，`/reasoning show` 查看当前值。也可以直接输入 `/reasoning high` 或 `/reasoning default` 恢复模型默认值。Mint 按服务商和模型分别记住选择。无法确认可用档位时会跳过自动选档，仍可用 `/reasoning` 查看手动选项。参见[推理强度与兼容性](docs/providers.md#reasoning-effort)。
 
-也可以在 macOS（Keychain）、Windows（凭据管理器）或 Linux（`secret-tool` / Secret Service，需 `DBUS_SESSION_BUS_ADDRESS`）上输入 `/connect google keychain`，等隐藏输入框出现后再输入密钥。只支持官方端点，凭据保存在系统凭据存储中，重启 Mint 后生效；不再使用时可运行 `/disconnect google keychain` 移除。`/models favorite` 收藏当前模型，`/models default` 将它设为启动默认值。命令行参数和环境变量优先。
+也可以在 macOS（Keychain）、Windows（凭据管理器）或 Linux（`secret-tool` / Secret Service，需 `DBUS_SESSION_BUS_ADDRESS`）上输入 `/connect google keychain`，等隐藏输入框出现后再输入密钥。只支持官方端点，凭据保存在系统凭据存储中并在当前会话立即生效；不再使用时可运行 `/disconnect google keychain` 即时移除。`/models favorite` 收藏当前模型，`/models default` 将它设为启动默认值。`config.json` 与 `settings.json` 均支持 JSONC 注释与尾逗号。命令行参数和环境变量优先。
 
 ## 常用能力
 

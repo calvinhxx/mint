@@ -21,6 +21,7 @@ public:
     explicit ModelRegistry(UserConfig defaults = load_user_config());
     std::vector<ProviderStatus> providers(const ModelChoice& active) const override;
     bool import_user_key(std::string_view name) override;
+    void set_keychain_provider(std::string_view provider, bool enabled) override;
     std::vector<std::string> favorite_models() const override { return defaults_.favorite_models; }
     ModelCatalog local_catalog(const ModelChoice& choice) const override;
     ModelCatalog discover(const ModelChoice& choice, bool refresh = false,
