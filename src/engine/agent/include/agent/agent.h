@@ -51,6 +51,13 @@ struct InputRead {
     std::function<std::string(const std::function<bool()>&)> read;
 };
 
+// Structured interactive clarification prompt issued by the model via ask_user.
+// 模型通过 ask_user 工具向用户发起的结构化澄清提问。
+struct UserQuestion {
+    std::string question;
+    std::vector<std::string> options;
+};
+
 struct TurnOptions {
     std::function<void(std::string_view)> text_delta{};
     std::function<void(std::string_view)> thinking_delta{};
@@ -111,6 +118,9 @@ struct TurnOptions {
     // Consume queued user guidance at a parent action boundary. Empty means no change.
     // 在主代理动作之间读取并移除排队的用户指引。空字符串表示没有新指引。
     std::function<std::string()> take_guidance{};
+    // Optional interactive user-clarification callback bound only in interactive TTY chat.
+    // 可选的交互式用户澄清回调，仅在交互式 TTY 会话中绑定。
+    std::function<std::string(const UserQuestion&, const std::function<bool()>&)> ask_user{};
     bool durable = false;
 
     std::size_t step_limit(std::size_t configured) const noexcept {

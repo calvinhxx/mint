@@ -1031,4 +1031,52 @@ int main() {
         check(traces[3].name == "run_command" && traces[3].target == "ctest" &&
               traces[3].summary == "Exit code: 0");
     }
+
+    // Verify ask_user forwards questions/options, enforces the 3-call cap, omits traces, and stays hidden in plan/subagent turns.
+    // 验证 ask_user 传递问题与选项、限制每轮最多 3 次、不写入轨迹，且在规划模式与子代理中保持隐藏。
+    {
+        Session session;
+        int asked = 0;
+        Agent agent({}, [&](const Turn& turn) -> ModelReply {
+            const bool has_ask =
+                std::ranges::find(turn.tools, "ask_user", &ToolSpec::name) != turn.tools.end();
+            if (turn.subagent) {
+                check(!has_ask);
+                return {"child ok", {}, {}};
+            }
+            if (turn.messages.back().content == "plan") {
+                check(!has_ask);
+                return {"plan ok", {}, {}};
+            }
+            check(has_ask);
+            if (turn.steps.empty()) {
+                ToolArray opts;
+                opts.items = {ToolValue{std::string("SQLite")}, ToolValue{std::string("Postgres")}};
+                return {"", {{"bad-question", "ask_user", {{"question", "Bad\nprompt"}}},
+                             {"q1", "ask_user", {{"question", "Which DB?"}, {"options", ToolBox<ToolArray>(opts)}}},
+                             {"q2", "ask_user", {{"question", "Port?"}}},
+                             {"q3", "ask_user", {{"question", "TLS?"}}},
+                             {"q4", "ask_user", {{"question", "One too many?"}}}}, {}};
+            }
+            const auto& results = turn.steps.back().results;
+            check(results.size() == 5 && results[0].failed);
+            check(!results[1].failed && results[1].output.find("SQLite") != std::string::npos);
+            check(!results[2].failed && results[2].output.find("free-text") != std::string::npos);
+            check(!results[3].failed);
+            check(results[4].failed && results[4].output.find("At most 3") != std::string::npos);
+            return {"clarified", {}, {}};
+        }, {}, {.max_steps = 8, .max_calls = 16, .delegation = true});
+        TurnOptions opts{
+            .ask_user = [&](const UserQuestion& q, const std::function<bool()>&) -> std::string {
+                ++asked;
+                if (!q.options.empty()) return q.options.front();
+                return "free-text";
+            }};
+        check(agent.ask(session, "build app", opts) == "clarified" && asked == 3);
+        check(session.tool_traces(0).empty());
+
+        TurnOptions plan_opts = opts;
+        plan_opts.mode = TaskMode::Plan;
+        check(agent.ask(session, "plan", plan_opts) == "plan ok");
+    }
 }

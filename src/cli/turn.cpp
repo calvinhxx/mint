@@ -2,6 +2,7 @@
 #include "commands/model_controller.h"
 #include "cli/console.h"
 #include "cli/display.h"
+#include "core/cancellation.h"
 #include "input/turn_input.h"
 #include "cli/json_events.h"
 #include "logging/log.h"
@@ -181,6 +182,39 @@ bool Conversation::run_turn(std::string question, bool stream, bool expand_menti
         else if (json) write_json_line(stdout, format_json_error(error, request_id));
         else print(stderr, "mint: " + error + "\n");
         return false;
+    }
+    // Bind interactive ask_user only in live TTY chat outside plan mode so non-TTY/plan tool sets stay unchanged.
+    // 仅在非规划模式的交互式 TTY 会话中绑定 ask_user，保持非交互与规划模式的工具集合不变。
+    if (listen && !options.plan_only(runtime_.state().session)) {
+        options.ask_user = [this](const UserQuestion& req, const std::function<bool()>& stop) -> std::string {
+            display_.stop_wait();
+            display_.discard();
+            print(stderr, "\n");
+            if (!req.options.empty()) {
+                auto labels = req.options;
+                labels.push_back("Custom response...");
+                const auto picked = console::choose_menu(
+                    req.question, labels, 0, "Select an option or choose Custom response");
+                check_cancelled(stop);
+                if (!picked) {
+                    display_.start_wait();
+                    return {};
+                }
+                if (*picked < req.options.size()) {
+                    display_.start_wait();
+                    return req.options[*picked];
+                }
+            } else {
+                console::print_styled(stderr, console::Style::BoldCyan, "Question: ");
+                print(stderr, req.question + "\n");
+            }
+            print(stderr, "Answer> ");
+            std::string line;
+            const bool ok = console::read_input(line);
+            check_cancelled(stop);
+            display_.start_wait();
+            return ok ? line : std::string{};
+        };
     }
 
     // Consume only after local validation. Failed mentions and hooks can be corrected in place.

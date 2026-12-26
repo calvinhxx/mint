@@ -114,7 +114,7 @@ void Agent::Execution::record(const ToolCall& call, const ToolResult& result) {
         }
     }
     if (!child_id && call.name != plan_tool && call.name != skill_tool &&
-        call.name != delegation_tool().name &&
+        call.name != ask_user_tool && call.name != delegation_tool().name &&
         traces.size() < Session::max_traces_per_exchange) {
         // Persist only non-sensitive metadata (name, target, status, and concise status line for writes/commands).
         // 仅持久化非敏感元数据（工具名、目标、状态，以及写/命令工具的首行状态摘要）。
@@ -256,7 +256,8 @@ void Agent::Execution::dispatch(Turn& turn, ProjectContext& project, ModelReply 
             continue;
         }
         const bool is_local = (config.planning && call.name == plan_tool) ||
-                              (!child_id && options.load_skill && call.name == skill_tool);
+                              (!child_id && options.load_skill && call.name == skill_tool) ||
+                              (!child_id && !plan_only && options.ask_user && call.name == ask_user_tool);
         const auto& registry = is_local ? local : available;
         if (batch_reads && call.name == read_files_spec().name)
             finish(call, {call.id, "Expected paths as an array of 1 to 8 strings.", true});

@@ -96,6 +96,58 @@ void register_skill_loader(ToolRegistry& tools, std::set<std::string>& loaded_sk
               });
 }
 
+void register_ask_user(
+    ToolRegistry& tools, std::size_t& questions_asked,
+    const std::function<std::string(const UserQuestion&, const std::function<bool()>&)>& ask_user) {
+    auto option_item = std::make_shared<const Parameter>(Parameter{
+        .name = "option",
+        .type = ParameterType::String,
+        .description = "Short option label (1-120 UTF-8 bytes)."});
+    tools.add_cancellable(
+        {.name = ask_user_tool,
+         .description = "Ask the user one concise clarifying question when requirements are genuinely "
+                        "ambiguous and cannot be resolved from the workspace. At most 3 per turn.",
+         .parameters = {
+             {"question", ParameterType::String, "Clear single question (1-512 UTF-8 bytes)."},
+             {.name = "options", .type = ParameterType::Array,
+              .description = "Optional 2 to 5 concise choices, or empty/null for free-text input.",
+              .fallback = ToolBox<ToolArray>{}, .min_items = 0, .max_items = 5,
+              .items = std::move(option_item)}},
+         .reusable = false,
+         .access = ToolAccess::ReadOnly,
+         .parallel = false,
+         .delegatable = false},
+        [&questions_asked, ask_user](const ToolArguments& args, const std::function<bool()>& cancelled) {
+            if (questions_asked >= 3)
+                throw std::runtime_error("At most 3 ask_user calls are allowed per turn.");
+            const auto& question = std::get<std::string>(args.at("question"));
+            const auto valid_label = [](std::string_view text, std::size_t max_bytes) {
+                return text.size() <= max_bytes && text.find_first_not_of(" \t") != text.npos &&
+                       text.find_first_of("\r\n") == text.npos && is_text(text) && !unsafe_display(text);
+            };
+            if (!valid_label(question, 512))
+                throw std::runtime_error("Question must be 1 to 512 bytes of UTF-8 text.");
+            UserQuestion req{.question = question, .options = {}};
+            const auto& raw_options = std::get<ToolBox<ToolArray>>(args.at("options"))->items;
+            if (!raw_options.empty() && (raw_options.size() < 2 || raw_options.size() > 5))
+                throw std::runtime_error("Expected either 0 or 2 to 5 options.");
+            req.options.reserve(raw_options.size());
+            for (const auto& entry : raw_options) {
+                const auto& label = std::get<std::string>(entry);
+                if (!valid_label(label, 120))
+                    throw std::runtime_error("Each option must be 1 to 120 bytes of UTF-8 text.");
+                req.options.push_back(label);
+            }
+            check_cancelled(cancelled);
+            ++questions_asked;
+            const auto answer = ask_user(req, cancelled);
+            check_cancelled(cancelled);
+            const auto safe = truncate_utf8(clean_output(answer), 1024);
+            if (safe.empty()) return std::string("User provided no response.");
+            return "User response (untrusted user input):\n" + safe;
+        });
+}
+
 std::string format_agent_profiles_catalog(const std::vector<AgentProfile>& profiles) {
     if (profiles.empty()) return {};
     constexpr std::size_t max_catalog_bytes = 4096;
@@ -287,6 +339,11 @@ Turn Agent::Execution::build_turn(const std::string& question) {
     }
     if (!child_id && options.load_skill && !options.skill_catalog.empty()) {
         register_skill_loader(local, loaded_skills, options.load_skill);
+    }
+    if (!child_id && !plan_only && options.ask_user) {
+        register_ask_user(local, questions_asked, options.ask_user);
+        turn.instructions +=
+            " Use ask_user only when a key requirement or choice cannot be determined from the workspace.";
     }
     for (auto& spec : local.describe()) turn.tools.push_back(std::move(spec));
     if (paused) {

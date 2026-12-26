@@ -103,7 +103,7 @@ mint --resume fix --continue --edit --delegate-edit --shell --verify auto
 3. 输入 `/view tools` 展开带 `[R]`/`[W]`/`[X]` 权限徽章与参数摘要的调用卡片，全屏状态栏会实时显示输入/输出 Token、缓存命中率与费用。`/changes all` 查看各检查点的文件差异。用 `/changes comment` 给文件或变更块留意见，检查后随下一条问题发送。`/changes clear` 可清空意见。
 4. 输入 `/timeline` 按轮次查看问答与文件变更。最新一轮关联的检查点可以确认撤销并回退对话。Shell 命令的副作用需要单独处理。
 5. 使用 `/sessions rename 登录流程` 修改会话标题，下次用 `/resume` 按标题查找。`Ctrl+R` 搜索输入历史，`Ctrl+G` 或 `/edit` 调用 `$VISUAL` / `$EDITOR` 编辑草稿，`/paste` 或 `/attach clipboard` 粘贴剪贴板图片，`--no-history` 关闭输入历史、最近模型和推理强度偏好的磁盘读写。
-6. 在 `.mint/agents/`、`.agents/agents/`、`.claude/agents/` 或 `$MINT_HOME/agents/` 放置自定义代理 Markdown 配置后，可通过 `mint --agent NAME`、`/agent use NAME` 或 `delegate_task` 使用；`--hook stop=CMD` 与其他钩子支持结构化 JSON 决策（`decision`、`reason`、`system_message`）；`--serve` 同时兼容扁平 JSONL v1 与 JSON-RPC 2.0 信封（新增 `agents/list` 方法）。
+6. 在 `.mint/agents/`、`.agents/agents/`、`.claude/agents/` 或 `$MINT_HOME/agents/` 放置自定义代理 Markdown 配置后，可通过 `mint --agent NAME`、`/agent use NAME` 或 `delegate_task` 使用；在对应 `commands/*.md` 目录放置自定义斜杠命令后，可通过 `/commands` 查看并直接输入 `/<name> [参数]` 展开执行；输入 `/init` 可分析仓库结构并生成或更新 `AGENTS.md`；交互式 TTY 会话中模型还可调用 `ask_user` 发起结构化澄清提问，并支持弹性文件编辑匹配、复合 Shell 权限规则、`lsp_implementation`/`lsp_incoming_calls`/`lsp_outgoing_calls` 与按需 MCP 资源工具。`--hook stop=CMD` 与其他钩子支持结构化 JSON 决策（`decision`、`reason`、`system_message`）；`--serve` 同时兼容扁平 JSONL v1 与 JSON-RPC 2.0 信封（新增 `agents/list` 方法）。
 
 Windows 原生控制台和 WSL2 都支持全屏显示和执行中输入。窗口至少需要 42 列、14 行，并且支持彩色 VT 输出。用 `mint --doctor` 查看当前终端能力。查看帮助、历史、工具和差异时，按 `/` 查找，回车后用 `n` 或 `N` 跳转，按 `Esc` 退出。
 

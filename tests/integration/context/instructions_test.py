@@ -6,7 +6,7 @@ import json
 
 from support.cli import responses_env
 from support.loopback import Endpoint, run_scripted
-from support.responses import KEY, answer
+from support.responses import KEY, answer, call, completed
 from support.terminal import read_until, send_line, terminal, terminal_process
 
 
@@ -21,7 +21,10 @@ class Gateway(Endpoint):
 
 def test_instructions(mint, root, server):
     base = f"http://127.0.0.1:{server.server_port}"
-    env = responses_env(root, server, TERM="dumb", MINT_MODELS_DEV="off", MINT_CONTEXT_BYTES="6000",
+    # Leave room for the interactive tool schemas and several short exchanges, but never the long answer.
+    # 为交互工具定义和几轮短对话预留空间，同时确保超长回答无法放入窗口。
+    context_bytes = 8192
+    env = responses_env(root, server, TERM="dumb", MINT_MODELS_DEV="off", MINT_CONTEXT_BYTES=str(context_bytes),
                         MINT_PRICE_PER_MTOK="1,0.1,2", HTTPS_PROXY=base, ALL_PROXY=base)
     server.calls, server.replies, server.unexpected = [], [], []
     project = root / "AGENTS.md"
@@ -60,11 +63,11 @@ def test_instructions(mint, root, server):
             assert "AGENTS.md" in status and str(len(first.encode())) in status, status
             assert first in send("/instructions show")
             context = send("/context")
-            assert "AGENTS.md" in context and "History 0 exchanges" in context and "Target 6000 bytes" in context
+            assert "AGENTS.md" in context and "History 0 exchanges" in context and f"Target {context_bytes} bytes" in context
 
             # The first answer forces compaction on the next turn. Only the new rules should survive.
             # 首轮回答触发下一轮压缩，压缩后的请求中只能包含新规则。
-            long_answer = "old-answer-" + "x" * 7200
+            long_answer = "old-answer-" + "x" * context_bytes
             ask("first question", first, long_answer)
             project.write_text(edited, encoding="utf-8")
             payload = ask("second question", edited)
@@ -107,6 +110,7 @@ def test_instructions(mint, root, server):
             assert "/context keep N" in send("/context keep")
             assert "Replay 1 (limit 1)" in send("/context")
             payload = ask("history-third", restored)
+            assert len(payload.encode()) <= context_bytes
             assert "history-first" not in payload and "history-second" in payload
             assert "Exchanges omitted 0  Replayed 1" in send("/context")
             assert "Replay 0 (limit 0)" in send("/context keep   0")
@@ -139,6 +143,31 @@ def test_instructions(mint, root, server):
             assert "local-only-2" not in ask("back-at-root", restored)
             send_line(master, "/exit")
             assert process.wait(timeout=5) == 0
+
+    # Custom commands may request clarification but must not override a built-in or retain the reply in history.
+    # 自定义命令可以触发澄清问题，但不能覆盖内置命令或将澄清答复写入历史记录。
+    commands = root / ".mint" / "commands"
+    commands.mkdir(parents=True, exist_ok=True)
+    (commands / "custom.md").write_text("---\ndescription: demo\n---\nTemplate $ARGUMENTS", encoding="utf-8")
+    (commands / "help.md").write_text("shadowed command", encoding="utf-8")
+    server.calls.clear()
+    with terminal() as (master, slave), terminal_process([mint], root, env, slave) as process:
+        read_until(master)
+        send("/stream off")
+        assert "/custom " in send("/commands")
+        send("/help")
+        assert not server.calls
+        server.replies = [completed(call("q", "ask_user", question="Choose a color?", options=[])), answer("Done")]
+        send_line(master, "/custom example")
+        assert "Choose a color?" in read_until(master, "Answer> ")
+        send_line(master, "VIOLET")
+        assert "Done" in read_until(master)
+        assert len(server.calls) == 2 and not server.replies and not server.unexpected
+        assert "Template example" in str(server.calls[0][2]["input"])
+        assert "VIOLET" in server.calls[1][2]["input"][-1]["output"]
+        assert "VIOLET" not in send("/history")
+        send_line(master, "/exit")
+        assert process.wait(timeout=5) == 0
 
 
 if __name__ == "__main__":

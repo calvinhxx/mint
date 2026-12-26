@@ -10,6 +10,7 @@ namespace mint {
 
 inline constexpr auto plan_tool = "update_plan";
 inline constexpr auto skill_tool = "load_skill";
+inline constexpr auto ask_user_tool = "ask_user";
 
 // Build the delegate_task spec, adding the optional agent field only when profiles exist.
 // 构建 delegate_task 工具规格，仅在配置了自定义代理时附带可选 agent 参数。
@@ -54,6 +55,7 @@ struct Agent::Execution {
     ToolRegistry local;
     std::set<std::string> call_ids;
     std::set<std::string> loaded_skills;
+    std::size_t questions_asked = 0;
     std::vector<ToolTrace> traces;
     std::vector<WorkerProgress> workers;
 
