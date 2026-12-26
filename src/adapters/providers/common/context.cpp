@@ -400,7 +400,7 @@ SummaryMessage attach_summary(Json& input, const Turn& turn, ConversationSummary
                               std::size_t prev_omitted, std::size_t omitted,
                               const std::function<SummaryMessage(std::size_t)>& summary_for,
                               std::size_t projection, std::size_t notice_bytes,
-                              std::size_t& size, bool& changed) {
+                              std::size_t& size) {
     for (auto i = prev_omitted; i < omitted; ++i) {
         check_cancelled(turn.cancelled);
         summary.add(turn.messages[2 * i].content, turn.messages[2 * i + 1].content);
@@ -411,7 +411,6 @@ SummaryMessage attach_summary(Json& input, const Turn& turn, ConversationSummary
     if (!notes.message.is_null()) {
         input.insert(input.begin(), std::move(notes.message));
         size += notes.wire_bytes ? notes.wire_bytes : notice_bytes;
-        changed = true;
     }
     return notes;
 }
@@ -442,7 +441,7 @@ void update_context_report(ContextReport& report, const Turn& turn, std::size_t 
     }
 }
 
-std::string reserve_and_finalize(Json& body, Json& input, std::string& bytes, bool changed,
+std::string reserve_and_finalize(Json& body, Json& input,
                                  const Json& system_msg, const Turn& turn, TurnBudget& budget,
                                  const WireCodec& codec, ModelWindow window,
                                  const ContextPolicy& policy, const AttachmentBudget& attachments,
@@ -450,7 +449,10 @@ std::string reserve_and_finalize(Json& body, Json& input, std::string& bytes, bo
                                  bool measure, const BudgetSnapshot& before, std::string_view base_url,
                                  std::size_t& measured_requests, std::uint64_t& input_estimate,
                                  std::optional<InputPrefix>& store_prefix) {
-    if (codec.finalize_messages(input, system_msg) || changed) bytes = body.dump();
+    // Serialize the request once after compaction and protocol-specific message finalization.
+    // 在上下文压缩和协议消息规范化完成后仅执行一次序列化。
+    static_cast<void>(codec.finalize_messages(input, system_msg));
+    std::string bytes = body.dump();
 
     // The target is soft. Always enforce the hard budget on the final serialized request.
     // 目标大小是软限制。最终序列化请求必须通过硬性预算检查。
@@ -510,10 +512,10 @@ std::string ContextWindow::encode(Json body, const Turn& turn, std::size_t targe
     auto assembled = assemble_messages(input, turn, report_.omitted, replays_->traces_dropped,
                                        codec, replays_->steps, excerpts_);
 
-    // Size the request with the model cap. Remaining budget can only shorten the encoded number.
-    // 先按模型上限计算请求大小。剩余预算只可能缩短该数字的编码长度。
+    // Size the request without allocating a serialized buffer before compaction completes.
+    // 在压缩完成前直接按 DOM 估算字节数，避免分配多余的整串序列化缓冲区。
     codec.output_limit_field(body) = policy.reserve;
-    auto bytes = body.dump();
+    const auto raw_body_size = json_wire_bytes(body);
     // A native OpenAI route with a custom URL keeps its conservative full-wire policy.
     // 使用自定义地址的 OpenAI 原生路由仍保留全量字节预留策略。
     const bool measure = !base_url.empty() && !turn.summarizing && (api != Api::Responses || base_url == openai_base);
@@ -522,8 +524,8 @@ std::string ContextWindow::encode(Json body, const Turn& turn, std::size_t targe
     const auto prefix = measure && prior && prior->api == api && prior->endpoint == base_url
         ? prior->measure(body, turn, before, codec) : PrefixSize{};
     const auto attachments = estimate_attachments(turn.attachments);
-    const auto media_bytes = std::min(attachments.base64_bytes, bytes.size());
-    const std::size_t base_size = bytes.size() - media_bytes +
+    const auto media_bytes = std::min(attachments.base64_bytes, raw_body_size);
+    const std::size_t base_size = raw_body_size - media_bytes +
                                   static_cast<std::size_t>(attachments.token_estimate);
     // Count the encoded prefix before trimming. Its empty placeholder replaces the two JSON string quotes.
     // When inserting a block prefix into an already-array user message, count the block plus its comma.
@@ -569,7 +571,6 @@ std::string ContextWindow::encode(Json body, const Turn& turn, std::size_t targe
     omitted = trim_old_history(input, history, omitted, size, projection);
     replays_->traces_dropped = std::max(replays_->traces_dropped, omitted);
     if (!project.is_null()) codec.prepend_project(input, std::move(project));
-    bool changed = project_wire || size != base_size || omitted != report_.omitted;
 
     // Project only the omitted pairs into a turn-local copy. A larger window can replay them in full later.
     // 只将省略的问答提炼到本轮副本，后续窗口扩大时仍可回放完整内容。
@@ -580,14 +581,14 @@ std::string ContextWindow::encode(Json body, const Turn& turn, std::size_t targe
             fit_summary(summary_, std::numeric_limits<std::size_t>::max(), codec).wire_bytes;
     }
     auto notes = attach_summary(input, turn, summary_, report_.omitted, omitted,
-                                summary_for, projection, notice_bytes, size, changed);
+                                summary_for, projection, notice_bytes, size);
     // Count only context removed here. Protocol-specific role merging sheds framing, not history.
     // 仅统计此处移除的上下文。协议层合并角色只减少封装开销，不减少历史内容。
     const auto removed = original + archived_bytes_ - size;
 
     auto measured_requests = report_.calibrated_requests;
     std::uint64_t input_estimate = 0;
-    auto final_bytes = reserve_and_finalize(body, input, bytes, changed, assembled.system_msg, turn, budget,
+    auto final_bytes = reserve_and_finalize(body, input, assembled.system_msg, turn, budget,
                                             codec, window, policy, attachments, prefix, prior, measure, before,
                                             base_url, measured_requests, input_estimate, replays_->previous);
     const auto initial_bytes = turn.steps.empty() ? final_bytes.size() : report_.initial_bytes;

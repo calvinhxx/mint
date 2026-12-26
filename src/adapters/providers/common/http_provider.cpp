@@ -51,6 +51,36 @@ bool equals_ascii_ci(std::string_view a, std::string_view b) noexcept {
     return true;
 }
 
+bool contains_ascii_ci(std::string_view haystack, std::string_view needle) noexcept {
+    if (needle.empty() || needle.size() > haystack.size()) return false;
+    for (std::size_t i = 0; i + needle.size() <= haystack.size(); ++i) {
+        if (equals_ascii_ci(haystack.substr(i, needle.size()), needle)) return true;
+    }
+    return false;
+}
+
+// Recognize context-window overflow errors across OpenAI, Anthropic, Gemini, and compatible gateways.
+// 识别 OpenAI、Anthropic、Gemini 及兼容网关的上下文窗口超限错误。
+bool is_context_limit_error(long status, const SafeErrorDetail& detail) noexcept {
+    if (status != 400 && status != 413 && status != 422) return false;
+    const auto has_token = [&](std::string_view expected) {
+        return detail.code == expected || detail.type == expected || detail.status == expected;
+    };
+    if (has_token("context_length_exceeded") || has_token("string_above_max_length")) return true;
+    const std::string_view msg = detail.excerpt;
+    if (msg.empty()) return false;
+    if (contains_ascii_ci(msg, "prompt is too long") ||
+        contains_ascii_ci(msg, "too many tokens") ||
+        contains_ascii_ci(msg, "maximum context length") ||
+        contains_ascii_ci(msg, "context_length_exceeded") ||
+        contains_ascii_ci(msg, "exceeds the maximum number of tokens")) {
+        return true;
+    }
+    const bool limit_word = contains_ascii_ci(msg, "exceed") || contains_ascii_ci(msg, "limit") ||
+                            contains_ascii_ci(msg, "maximum");
+    return limit_word && (contains_ascii_ci(msg, "token count") || contains_ascii_ci(msg, "context window"));
+}
+
 bool is_token_char(unsigned char ch) noexcept {
     return std::isalnum(ch) || ch == '_' || ch == '-' || ch == '.' || ch == '+';
 }
@@ -283,9 +313,10 @@ HttpResponse HttpProvider::exchange(const Turn& turn, TurnBudget& budget, std::s
                                      req_suffix);
         throw ProviderUnavailable("API rate limit or quota exceeded (429)." + req_suffix);
     }
-    if ((reply.status == 400 || reply.status == 422) &&
-        (has_token("context_length_exceeded") || has_token("string_above_max_length"))) {
-        const auto reason = has_token("context_length_exceeded") ? "context_length_exceeded" : "string_above_max_length";
+    if (is_context_limit_error(reply.status, detail)) {
+        const char* reason = has_token("context_length_exceeded") ? "context_length_exceeded"
+                             : has_token("string_above_max_length") ? "string_above_max_length"
+                                                                    : "context_limit";
         throw ContextLengthExceeded("API request exceeded the model context limit (HTTP " + std::to_string(reply.status) +
                                     ", " + reason + "). Narrow the question or run /context compact." +
                                     req_suffix);

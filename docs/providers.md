@@ -198,7 +198,7 @@ On Windows, Mint also reports an available local proxy for OpenAI, Google Gemini
 
 Run `mint --doctor network` or `/doctor network` to send a HEAD probe to the main base URL with no auth header, prompt, or redirects (4-second connect, 8-second total). Even HTTP 401 confirms reachability; verify keys and permissions separately.
 
-Inference requests time out after 120 seconds (15 seconds to connect), though sockets can fail sooner. Errors report elapsed time separately from the limit plus the last connection stage when known. Response bodies cap at 16 MiB. Mint retries eligible transient failures within `MINT_MAX_RETRIES` (default 2, range 0 to 5). See the [HTTP provider](../src/adapters/providers/common/http_provider.cpp) for stream replay limits. Errors omit raw server response bodies.
+Inference requests time out after 120 seconds (15 seconds to connect), though sockets can fail sooner. Errors report elapsed time separately from the limit plus the last connection stage when known. Response bodies cap at 16 MiB. Context-window overflow errors from OpenAI, Anthropic, Google Gemini, and compatible gateways are normalized into `ContextLengthExceeded` so the engine can automatically compact and retry once. Mint retries eligible transient failures within `MINT_MAX_RETRIES` (default 2, range 0 to 5). See the [HTTP provider](../src/adapters/providers/common/http_provider.cpp) for stream replay limits. Errors omit raw server response bodies.
 
 ## Requests and replay
 
