@@ -292,6 +292,13 @@ def test_cli(mint, root, server):
         encoding="utf-8", capture_output=True, timeout=10)
     assert bad_attach.returncode != 0 and not server.calls, bad_attach
 
+    # Verify bare `mint serve` subcommand emits JSON error on bad flags.
+    # 验证裸子命令 `mint serve` 遇到非法选项时仍输出 JSON 错误。
+    bad_serve = subprocess.run([mint, "serve", "--bad-flag"], cwd=root, env=responses_env(root, server),
+                               input="", encoding="utf-8", capture_output=True, timeout=5)
+    assert bad_serve.returncode != 0 and not bad_serve.stderr, bad_serve
+    assert json.loads(bad_serve.stdout)["type"] == "error", bad_serve.stdout
+
     # Verify retry-after-ms, HTTP-date Retry-After, and zero-output transient SSE response.failed retries.
     # 验证 retry-after-ms、HTTP-date Retry-After 以及零输出瞬态 response.failed SSE 重试。
     from email.utils import formatdate

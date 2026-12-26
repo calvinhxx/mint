@@ -343,6 +343,8 @@ int main() {
     check(agented.agent == "reviewer" && agented.question == "inspect");
     check(parse({"mint", "--agent", "reviewer", "--plan"}).plan_only);
     check(parse({"mint", "--resume", "topic", "--agent", "reviewer"}).agent == "reviewer");
+    check(parse({"mint", "--serve", "--agent", "reviewer"}).action == CliAction::Serve);
+    if (has_shell) check(parse({"mint", "--review", "--agent", "reviewer"}).action == CliAction::Review);
     rejected({"mint", "--agents", "extra"});
     rejected({"mint", "agents", "--json"});
     rejected({"mint", "--agent"});

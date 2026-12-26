@@ -100,13 +100,13 @@ constexpr std::uint64_t review_allowed = mask(
     OptionGroup::SessionNew, OptionGroup::SessionResume, OptionGroup::Web, OptionGroup::TrustProject,
     OptionGroup::Trace, OptionGroup::Json, OptionGroup::Stream, OptionGroup::Reasoning,
     OptionGroup::Thinking, OptionGroup::OutputSchema, OptionGroup::ExternalTools, OptionGroup::Skills,
-    OptionGroup::NoProjectRules, OptionGroup::Models, OptionGroup::Subagents);
+    OptionGroup::Agent, OptionGroup::NoProjectRules, OptionGroup::Models, OptionGroup::Subagents);
 constexpr std::uint64_t serve_allowed = mask(
     OptionGroup::SessionNew, OptionGroup::SessionResume, OptionGroup::Edit, OptionGroup::Shell,
     OptionGroup::PermissionMode, OptionGroup::Sandbox, OptionGroup::Web, OptionGroup::TrustProject,
     OptionGroup::Trace, OptionGroup::Reasoning, OptionGroup::Thinking, OptionGroup::Summary,
-    OptionGroup::OutputSchema, OptionGroup::ExternalTools, OptionGroup::Skills, OptionGroup::NoProjectRules,
-    OptionGroup::Models, OptionGroup::Subagents);
+    OptionGroup::OutputSchema, OptionGroup::ExternalTools, OptionGroup::Skills, OptionGroup::Agent,
+    OptionGroup::NoProjectRules, OptionGroup::Models, OptionGroup::Subagents);
 
 constexpr ActionSpec action_specs[] = {
     {CliAction::Run, all_groups, ""},

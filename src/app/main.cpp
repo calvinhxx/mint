@@ -22,11 +22,11 @@ bool has_json_flag(int argc, const mint::CliChar* const argv[]) noexcept {
 #ifdef _WIN32
         const std::wstring_view arg(argv[i]);
         if (arg == L"--") return false;
-        if (arg == L"--json" || arg == L"--serve") return true;
+        if (arg == L"--json" || arg == L"--serve" || (i == 1 && arg == L"serve")) return true;
 #else
         const std::string_view arg(argv[i]);
         if (arg == "--") return false;
-        if (arg == "--json" || arg == "--serve") return true;
+        if (arg == "--json" || arg == "--serve" || (i == 1 && arg == "serve")) return true;
 #endif
     }
     return false;
