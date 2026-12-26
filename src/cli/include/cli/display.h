@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <cstdio>
+#include <functional>
 #include <map>
 #include <memory>
 #include <span>
@@ -39,6 +40,9 @@ public:
     Display& operator=(const Display&) = delete;
 
     AgentEvents events() &;
+    // Query live edit/shell capabilities so runtime /permissions toggles stay reflected.
+    // 查询实时编辑/命令权限状态，使运行期 /permissions 切换立即生效。
+    void set_capability_query(std::function<bool(std::string_view)> query);
     std::string mode() const;
     ChatScreen& screen() noexcept { return screen_; }
     void diff(std::string_view text) const;
@@ -68,6 +72,7 @@ private:
     std::size_t hidden_ = 0;
     bool editing_;
     bool shell_;
+    std::function<bool(std::string_view)> capability_enabled_;
     bool delegation_;
     bool worker_edits_ = false;
     bool plan_changed_ = false;

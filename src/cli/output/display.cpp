@@ -120,8 +120,14 @@ Display::Display(const CliOptions& options)
 
 Display::~Display() = default;
 
+void Display::set_capability_query(std::function<bool(std::string_view)> query) {
+    capability_enabled_ = std::move(query);
+}
+
 std::string Display::mode() const {
-    return shell_ ? (editing_ ? "edit+shell" : "shell") : (editing_ ? "edit" : "");
+    const bool editing = capability_enabled_ ? capability_enabled_("edit") : editing_;
+    const bool shell = capability_enabled_ ? capability_enabled_("shell") : shell_;
+    return shell ? (editing ? "edit+shell" : "shell") : (editing ? "edit" : "");
 }
 
 void Display::diff(std::string_view text) const {
@@ -364,7 +370,7 @@ AgentEvents Display::events() & {
             print(stderr, "  Skipped. " + result.output + "\n");
         } else if (call.name == "update_plan" && result.failed) {
             print(stderr, "  Plan unchanged. " + result.output + "\n");
-        } else if (shell_ && call.name == "run_command") {
+        } else if (call.name == "run_command") {
             // Print the local status line only. Program output is untrusted.
             // 仅显示本地生成的状态行。程序输出不可信。
             print(stderr, "  " + result.output.substr(0, result.output.find('\n')) + "\n");

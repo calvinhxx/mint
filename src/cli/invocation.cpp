@@ -82,6 +82,8 @@ ConversationInput read_conversation_input(CliOptions& cli, const WorkspaceHost& 
 int run_conversation(AgentRuntime& runtime, ModelService& registry, CliOptions cli,
                      ProjectSource project, WorkspaceHost host, ConversationInput input) {
     Display display(cli);
+    if (host.permissions.capability_enabled)
+        display.set_capability_query(host.permissions.capability_enabled);
     // Unbind the command output sink before Display is destroyed.
     // 在 Display 析构前解绑命令输出接收器，避免悬垂引用。
     struct CommandOutputGuard {

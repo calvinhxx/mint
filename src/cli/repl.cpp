@@ -15,7 +15,6 @@ using console::print;
 
 int Conversation::chat() {
     bool stream = console::is_terminal(stdout);
-    const auto mode = display_.mode();
     const auto& model = runtime_.models();
     models_->load_preferences();
     const auto& state = runtime_.state();
@@ -69,6 +68,7 @@ int Conversation::chat() {
         } else if (!first && draft_.followups.empty() && console::supports_color(stderr)) {
             show_status(false);
         }
+        const auto mode = display_.mode();
         auto prefix = planning() ? "[plan] " : mode.empty() ? std::string{} : "[" + mode + "] ";
         if (!state.name.empty()) prefix += "[" + state.name + "] ";
         if (!draft_.followups.empty()) {
