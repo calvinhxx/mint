@@ -39,6 +39,9 @@ struct EditApproval {
     std::string_view path;
     std::string_view preview;
     bool create;
+    // Populated for move_file so permission rules check both source and destination.
+    // 为 move_file 填充源路径，使权限规则同时校验源和目标路径。
+    std::string_view source_path{};
 
     // Existing preview-only hosts can still accept a string_view.
     // 旧版仅使用预览文本的宿主仍能接收 string_view。

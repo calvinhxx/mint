@@ -333,9 +333,14 @@ bool matches_edited(std::string_view token, const std::shared_ptr<const Identity
     return token.empty();
 }
 
+std::optional<unsigned> file_mode(const Snapshot&) noexcept {
+    return std::nullopt;
+}
+
 std::shared_ptr<const Identity> commit(const fs::path& root, const fs::path& relative, const Snapshot& expected,
                                        std::string_view replacement, const std::function<bool()>& cancelled,
-                                       const std::function<void(std::string_view)>& prepare) {
+                                       const std::function<void(std::string_view)>& prepare,
+                                       std::optional<unsigned>) {
     check_cancelled(cancelled);
     if (replacement.size() > workspace_detail::max_file) throw std::runtime_error("File exceeds 4 MiB");
     Target target(root, relative);

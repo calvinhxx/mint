@@ -114,7 +114,7 @@ enum class ToolAccess { ReadOnly, Write, Execute };
 
 // A tool may declare a workspace target in its "path" argument.
 // 工具可声明其 path 参数指向工作区中的目标。
-enum class ToolPath { None, Existing, Create };
+enum class ToolPath { None, Existing, Create, Move };
 
 struct ToolSpec {
     std::string name;

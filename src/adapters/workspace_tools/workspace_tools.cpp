@@ -265,11 +265,13 @@ ToolRegistry make_tools(const Workspace& workspace, const WorkspaceApprovals& ap
                             "Not tracked in file undo checkpoints.",
              .parameters = {path},
              .target = ToolPath::Existing},
-            [workspace, approve = approvals.edit](const auto& args, const auto& cancelled) {
-                return workspace.delete_file(text(args, "path"), approve, cancelled);
+            [workspace, approve = approvals.edit, after = approvals.after_edit](const auto& args, const auto& cancelled) {
+                const auto rel = text(args, "path");
+                auto out = workspace.delete_file(rel, approve, cancelled);
+                return append_after_edit(after, std::move(out), rel, cancelled);
             });
-        // move_file uses from/to instead of path, so leave ToolSpec::target as ToolPath::None.
-        // move_file 使用 from/to 参数而非 path，因此 ToolSpec::target 设为 ToolPath::None。
+        // move_file uses from/to instead of path, so mark ToolSpec::target as ToolPath::Move.
+        // move_file 使用 from/to 参数而非 path，因此 ToolSpec::target 设为 ToolPath::Move。
         tools.add_write(
             {.name = "move_file",
              .description = "Move or rename a single regular file inside the workspace after approval. "
@@ -279,10 +281,12 @@ ToolRegistry make_tools(const Workspace& workspace, const WorkspaceApprovals& ap
                  {"to", ParameterType::String, "New workspace-relative destination file path."},
                  {"create_parents", ParameterType::Boolean,
                   "Create missing destination parent directories inside the workspace. Null selects false.", false}},
-             .target = ToolPath::None},
-            [workspace, approve = approvals.edit](const auto& args, const auto& cancelled) {
-                return workspace.move_file(text(args, "from"), text(args, "to"), approve, cancelled,
-                                           std::get<bool>(args.at("create_parents")));
+             .target = ToolPath::Move},
+            [workspace, approve = approvals.edit, after = approvals.after_edit](const auto& args, const auto& cancelled) {
+                const auto to_path = text(args, "to");
+                auto out = workspace.move_file(text(args, "from"), to_path, approve, cancelled,
+                                               std::get<bool>(args.at("create_parents")));
+                return append_after_edit(after, std::move(out), to_path, cancelled);
             });
     }
     if (approvals.command) {

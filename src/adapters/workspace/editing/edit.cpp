@@ -639,6 +639,7 @@ std::string Workspace::delete_file(const std::string& relative, const ApproveEdi
     check_cancelled(cancelled);
     if (!accepted) throw std::runtime_error("User declined this deletion. Do not retry it.");
     const bool synced = edit_file::remove_created(root_path(), path, snapshot, cancelled);
+    forget_read_hash(path);
     if (!synced) throw PublicationUncertain{};
     return "Deleted " + rel + " (not tracked in file undo checkpoints).";
 }
@@ -671,19 +672,20 @@ std::string Workspace::move_file(const std::string& from_relative, const std::st
     const auto preview = "--- a/" + from_rel + "\n+++ b/" + to_rel + "\n[move " +
                          std::to_string(src_snapshot.bytes.size()) + " bytes]\n";
     check_cancelled(cancelled);
-    const bool accepted = approve({to_rel, preview, false});
+    const bool accepted = approve({to_rel, preview, false, from_rel});
     check_cancelled(cancelled);
     if (!accepted) throw std::runtime_error("User declined this move. Do not retry it.");
 
     std::vector<fs::path> created_dirs;
     std::shared_ptr<const edit_file::Identity> dst_id;
     const auto next_hash = fnv1a_64(src_snapshot.bytes);
+    const auto source_mode = edit_file::file_mode(src_snapshot);
     try {
         if (!dst_parent_exists) {
             created_dirs = create_missing_parents(root_path(), to_path, cancelled);
             dst_snapshot = edit_file::read(root_path(), to_path, true);
         }
-        dst_id = edit_file::commit(root_path(), to_path, dst_snapshot, src_snapshot.bytes, cancelled);
+        dst_id = edit_file::commit(root_path(), to_path, dst_snapshot, src_snapshot.bytes, cancelled, {}, source_mode);
     } catch (...) {
         remove_empty_dirs(created_dirs);
         throw;
@@ -696,6 +698,7 @@ std::string Workspace::move_file(const std::string& from_relative, const std::st
         record_read_hash(to_path, next_hash);
         throw std::runtime_error("Created " + to_rel + " but could not remove " + from_rel + ": " + error.what());
     }
+    forget_read_hash(from_path);
     record_read_hash(to_path, next_hash);
     if (!edit_file::synced(dst_id) || !src_synced) throw PublicationUncertain{};
     return "Moved " + from_rel + " to " + to_rel + " (not tracked in file undo checkpoints).";

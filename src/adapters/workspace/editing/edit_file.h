@@ -3,6 +3,7 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -33,12 +34,16 @@ bool matches_edited(std::string_view recorded_version, const std::shared_ptr<con
 // Use only for a pending publication, alongside exact bytes. Completed writes require the full version.
 // 仅结合完整字节核对尚未确认发布的文件。已完成的写入仍须核对完整版本。
 bool matches_staged(std::string_view token, const std::shared_ptr<const Identity>& identity);
+// Return the POSIX permission bits for an existing file snapshot, if applicable.
+// 在适用时返回已有文件快照的 POSIX 权限位。
+std::optional<unsigned> file_mode(const Snapshot& snapshot) noexcept;
 // The optional callback must persist the staging token or throw before publication.
 // 可选回调必须在发布前持久化暂存标识，失败时抛出异常。
 std::shared_ptr<const Identity> commit(const std::filesystem::path& root, const std::filesystem::path& relative,
                                       const Snapshot& expected, std::string_view replacement,
                                       const std::function<bool()>& cancelled,
-                                      const std::function<void(std::string_view)>& prepare = {});
+                                      const std::function<void(std::string_view)>& prepare = {},
+                                      std::optional<unsigned> create_mode = std::nullopt);
 bool remove_created(const std::filesystem::path& root, const std::filesystem::path& relative,
                     const Snapshot& expected, const std::function<bool()>& cancelled);
 

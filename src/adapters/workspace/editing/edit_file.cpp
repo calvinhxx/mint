@@ -399,9 +399,15 @@ bool remove_created(const fs::path& root, const fs::path& relative, const Snapsh
     return platform::sync_descriptor(parent.fd);
 }
 
+std::optional<unsigned> file_mode(const Snapshot& snapshot) noexcept {
+    if (!snapshot.identity || snapshot.identity->source.fd < 0) return std::nullopt;
+    return static_cast<unsigned>(snapshot.identity->original.st_mode & 0777u);
+}
+
 std::shared_ptr<const Identity> commit(const fs::path& root, const fs::path& relative, const Snapshot& expected,
                                        std::string_view replacement, const std::function<bool()>& cancelled,
-                                       const std::function<void(std::string_view)>& prepare) {
+                                       const std::function<void(std::string_view)>& prepare,
+                                       std::optional<unsigned> create_mode) {
     check_cancelled(cancelled);
     if (replacement.size() > max_bytes) throw std::runtime_error("File exceeds 4 MiB");
     Descriptor parent;
@@ -429,7 +435,8 @@ std::shared_ptr<const Identity> commit(const fs::path& root, const fs::path& rel
     published->source.reset(::openat(parent.fd, temp.name.c_str(),
                                       O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_NOCTTY | O_CLOEXEC));
     published->birth_suffix = birth_suffix(published->source.fd);
-    auto mode = static_cast<mode_t>(create ? 0600 : id.original.st_mode & 0777);
+    auto mode = static_cast<mode_t>(create ? (create_mode ? (*create_mode & 0777u) : 0600u)
+                                           : (id.original.st_mode & 0777));
     if (::fchmod(temp.file.fd, mode) != 0) throw std::runtime_error("Cannot set file permissions");
     if (!platform::sync_descriptor(temp.file.fd)) throw std::runtime_error("Cannot finish temporary file");
     const auto staged = status(temp.file.fd);

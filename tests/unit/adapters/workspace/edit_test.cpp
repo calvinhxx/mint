@@ -431,14 +431,39 @@ int main() try {
 
     write_file(root / "src_mv.txt", "payload\n");
     write_file(root / "taken.txt", "keep\n");
+#ifndef _WIN32
+    fs::permissions(root / "src_mv.txt",
+                    fs::perms::owner_all | fs::perms::group_read | fs::perms::group_exec |
+                        fs::perms::others_read | fs::perms::others_exec);
+#endif
     expect_error([&] { cp_ws.move_file("src_mv.txt", "src_mv.txt", never); });
     expect_error([&] { cp_ws.move_file("src_mv.txt", "taken.txt", never); });
     expect_error([&] { cp_ws.move_file("src_mv.txt", "mv_dir/sub/dst.txt", never, {}, false); });
     expect_error([&] { cp_ws.move_file("src_mv.txt", "dst_mv.txt", [](std::string_view) { return false; }); });
     check(fs::exists(root / "src_mv.txt") && !fs::exists(root / "dst_mv.txt"));
-    const auto mv_msg = cp_ws.move_file("src_mv.txt", "mv_dir/sub/dst.txt", yes, {}, true);
+    static_cast<void>(cp_ws.read_file("src_mv.txt"));
+    std::string move_source;
+    const auto capture_move_yes = [&](const EditApproval& req) {
+        move_source = std::string(req.source_path);
+        return true;
+    };
+    const auto mv_msg = cp_ws.move_file("src_mv.txt", "mv_dir/sub/dst.txt", capture_move_yes, {}, true);
+    check(move_source == "src_mv.txt");
     check(!fs::exists(root / "src_mv.txt") && read_bytes(root / "mv_dir/sub/dst.txt") == "payload\n" &&
           mv_msg.find("not tracked in file undo checkpoints") != std::string::npos);
+#ifndef _WIN32
+    check((fs::status(root / "mv_dir/sub/dst.txt").permissions() & fs::perms::owner_exec) == fs::perms::owner_exec);
+#endif
+    // Recreating a deleted or moved-from file must not trip a stale read hash.
+    // 删除或移走文件后，在同一路径重新创建或编辑不得触发过期哈希误报。
+    history->begin_turn();
+    write_file(root / "del_me.txt", "recreated\n");
+    cp_ws.apply({"del_me.txt", "recreated", "updated"}, yes);
+    check(read_bytes(root / "del_me.txt") == "updated\n");
+    write_file(root / "src_mv.txt", "recreated\n");
+    cp_ws.apply({"src_mv.txt", "recreated", "updated"}, yes);
+    check(read_bytes(root / "src_mv.txt") == "updated\n");
+    static_cast<void>(history->finish_turn());
 
     // A verified replacement and its undo must leave no staging or backup files.
     // 经核验的替换和撤销不应留下暂存文件或备份文件。

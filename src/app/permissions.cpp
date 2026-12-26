@@ -134,10 +134,14 @@ public:
         if (!enabled) throw std::runtime_error("File edits disabled. Use /permissions edit on.");
         // Deny rules (exact or glob) always win across every mode.
         // 拒绝规则（精确路径或 glob）在所有模式下均优先。
-        if (deny_edits_(request.path, false)) throw std::runtime_error("Blocked by permission deny rule for this file.");
+        if (deny_edits_(request.path, false) ||
+            (!request.source_path.empty() && deny_edits_(request.source_path, false)))
+            throw std::runtime_error("Blocked by permission deny rule for this file.");
         // Non-exact glob allow rules only apply outside Rules mode so CI rules mode stays strict.
         // 非精确 glob 放行规则仅在非 Rules 模式下生效，确保 CI rules 模式保持严格精确匹配。
-        if (allow_edits_(request.path, mode == PermissionMode::Rules)) {
+        const bool exact_only = mode == PermissionMode::Rules;
+        if (allow_edits_(request.path, exact_only) &&
+            (request.source_path.empty() || allow_edits_(request.source_path, exact_only))) {
             if (!quiet_rules_) console::print(stderr, "Allowed by file permission rule.\n");
             return true;
         }
@@ -146,7 +150,9 @@ public:
         if (mode == PermissionMode::AutoEdit || mode == PermissionMode::Yolo) return true;
         {
             const std::lock_guard lock(mutex_);
-            if (session_.edits || turn_.edits || session_.files.contains(request.path)) return true;
+            const bool file_granted = session_.files.contains(request.path) &&
+                                      (request.source_path.empty() || session_.files.contains(request.source_path));
+            if (session_.edits || turn_.edits || file_granted) return true;
         }
         const auto decision = prompter
             ? prompter(console::Approval::Edit, request.path, request.preview, {})
@@ -157,6 +163,8 @@ public:
             return false;
         }
         const std::lock_guard lock(mutex_);
+        // A move approves the source once. Only the displayed target gets a session grant.
+        // 移动操作仅单次授权源路径，只有审批中显示的目标路径获得会话授权。
         if (decision.choice == Choice::AllowFile) session_.files.emplace(request.path);
         if (decision.choice == Choice::AllowTurn) turn_.edits = true;
         if (decision.choice == Choice::AllowSession) session_.edits = true;

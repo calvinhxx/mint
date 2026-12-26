@@ -153,6 +153,15 @@ void validate_parameter(const Parameter& p, const std::string& owner, std::size_
 
 void ToolRegistry::validate_schema(const ToolSpec& spec) {
     validate_fields(spec.parameters, spec.name, 0);
+    if (spec.target == ToolPath::Move) {
+        const auto from = std::ranges::find(spec.parameters, "from", &Parameter::name);
+        const auto to = std::ranges::find(spec.parameters, "to", &Parameter::name);
+        if (spec.access != ToolAccess::Write ||
+            from == spec.parameters.end() || from->type != ParameterType::String || from->fallback ||
+            to == spec.parameters.end() || to->type != ParameterType::String || to->fallback)
+            throw std::invalid_argument("Invalid workspace move target for " + spec.name);
+        return;
+    }
     if (spec.target != ToolPath::None) {
         const auto path = std::ranges::find(spec.parameters, "path", &Parameter::name);
         if (path == spec.parameters.end() || path->type != ParameterType::String || path->fallback ||

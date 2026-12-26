@@ -77,8 +77,17 @@ std::optional<ToolResult> ProjectContext::before_write(const ToolCall& call) {
     if (!spec) return {};
     try {
         const auto args = ToolRegistry::validate(*spec, call.arguments);
-        const auto& path = std::get<std::string>(args.at("path"));
-        if (include(resolve_(path, spec->target == ToolPath::Create)))
+        bool unseen = false;
+        if (spec->target == ToolPath::Move) {
+            // Check scoped AGENTS.md rules for both source and destination on move_file.
+            // 执行 move_file 前同时检查源路径与目标路径作用域内的 AGENTS.md 规则。
+            unseen = include(resolve_(std::get<std::string>(args.at("from")), false)) || unseen;
+            unseen = include(resolve_(std::get<std::string>(args.at("to")), true)) || unseen;
+        } else {
+            const auto& path = std::get<std::string>(args.at("path"));
+            unseen = include(resolve_(path, spec->target == ToolPath::Create));
+        }
+        if (unseen)
             return ToolResult{call.id, "No change made. Review the newly loaded AGENTS.md rules for this path "
                                        "and resubmit a compliant change if still needed.", true};
     } catch (const std::invalid_argument& error) {

@@ -111,6 +111,14 @@ void Workspace::record_read_hash(const fs::path& relative, std::uint64_t hash) c
     state_->read_hashes[key] = ReadHashEntry{hash, ++state_->read_seq};
 }
 
+void Workspace::forget_read_hash(const fs::path& relative) const {
+    const auto u8 = relative.generic_u8string();
+    const std::string key(u8.begin(), u8.end());
+    if (key.empty()) return;
+    const std::lock_guard lock(state_->mutex);
+    state_->read_hashes.erase(key);
+}
+
 std::optional<std::uint64_t> Workspace::last_read_hash(const fs::path& relative) const {
     const auto u8 = relative.generic_u8string();
     const std::string key(u8.begin(), u8.end());

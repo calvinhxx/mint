@@ -113,6 +113,7 @@ private:
     std::string store_spill(std::string content, bool capped) const;
     void record_read(const std::filesystem::path& relative, std::string_view contents) const;
     void record_read_hash(const std::filesystem::path& relative, std::uint64_t hash) const;
+    void forget_read_hash(const std::filesystem::path& relative) const;
     std::optional<std::uint64_t> last_read_hash(const std::filesystem::path& relative) const;
     struct State;
     std::shared_ptr<State> state_;
