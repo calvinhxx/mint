@@ -7,6 +7,7 @@
 #include <csignal>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <stdexcept>
 
 #include <poll.h>
@@ -20,16 +21,34 @@ namespace {
 // The signal handler only sets a flag. The agent and HTTP client check it synchronously.
 // 信号处理函数只设置标志，由代理循环和 HTTP 客户端同步检查。
 std::atomic_flag interrupted{};
+std::mutex interrupt_mutex;
+int guard_depth = 0;
+struct sigaction saved_action{};
 void interrupt(int) { interrupted.test_and_set(std::memory_order_relaxed); }
 } // namespace（匿名命名空间）
 
 TurnInterrupt::TurnInterrupt() {
-    interrupted.clear(std::memory_order_relaxed);
-    previous_ = std::signal(SIGINT, interrupt);
-    if (previous_ == SIG_ERR) throw std::runtime_error("Cannot handle Ctrl+C");
+    const std::lock_guard lock(interrupt_mutex);
+    if (guard_depth == 0) {
+        interrupted.clear(std::memory_order_relaxed);
+        struct sigaction action{};
+        action.sa_handler = interrupt;
+        sigemptyset(&action.sa_mask);
+        // Disable SA_RESTART so Ctrl+C interrupts blocking reads such as ask_user.
+        // 不设置 SA_RESTART，确保 Ctrl+C 能打断 ask_user 等阻塞读取。
+        action.sa_flags = 0;
+        if (sigaction(SIGINT, &action, &saved_action) != 0)
+            throw std::runtime_error("Cannot handle Ctrl+C");
+    }
+    ++guard_depth;
+    active_ = true;
 }
 
-TurnInterrupt::~TurnInterrupt() { std::signal(SIGINT, previous_); }
+TurnInterrupt::~TurnInterrupt() {
+    if (!active_) return;
+    const std::lock_guard lock(interrupt_mutex);
+    if (--guard_depth == 0) sigaction(SIGINT, &saved_action, nullptr);
+}
 
 bool TurnInterrupt::cancelled() noexcept { return interrupted.test(std::memory_order_relaxed); }
 

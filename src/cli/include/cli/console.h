@@ -23,11 +23,7 @@ public:
     static bool cancelled() noexcept;
 
 private:
-#ifdef _WIN32
-    bool registered_ = false;
-#else
-    void (*previous_)(int);
-#endif
+    bool active_ = false;
 };
 
 void initialize();

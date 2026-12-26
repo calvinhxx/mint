@@ -1,6 +1,8 @@
 #include "console_backend.h"
+#include "core/cancellation.h"
 #include "core/text.h"
 
+#include <cerrno>
 #include <stdexcept>
 
 namespace mint::console {
@@ -164,7 +166,15 @@ bool read_bytes(std::string& text, bool one_line) {
         }
         text += static_cast<char>(ch);
     }
-    if (std::ferror(stdin)) throw std::runtime_error("Cannot read stdin");
+    if (std::ferror(stdin)) {
+        const int err = errno;
+        std::clearerr(stdin);
+        if (err == EINTR) {
+            check_cancelled(TurnInterrupt::cancelled);
+            return false;
+        }
+        throw std::runtime_error("Cannot read stdin");
+    }
     return !text.empty();
 }
 

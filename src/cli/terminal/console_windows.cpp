@@ -4,6 +4,7 @@
 #include <atomic>
 #include <initializer_list>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
 #include <utility>
 
@@ -17,6 +18,9 @@ namespace {
 // Windows calls this handler on another thread. Keep accepting interrupts until cleanup finishes.
 // Windows 从另一线程调用此处理函数，直到资源清理完成都应继续接收中断。
 std::atomic_flag interrupted{};
+std::mutex interrupt_mutex;
+int guard_depth = 0;
+bool handler_registered = false;
 BOOL WINAPI interrupt(DWORD event) {
     if (event != CTRL_C_EVENT && event != CTRL_BREAK_EVENT) return FALSE;
     interrupted.test_and_set(std::memory_order_relaxed);
@@ -139,16 +143,26 @@ bool approval_console(HANDLE input, HANDLE output) {
 
 TurnInterrupt::TurnInterrupt() {
     reset_input();
-    interrupted.clear(std::memory_order_relaxed);
-    registered_ = SetConsoleCtrlHandler(interrupt, TRUE) != 0;
-    // Detached clients can still cancel through the server protocol.
-    // 无控制台的客户端仍可通过服务协议取消。
-    if (!registered_ && GetConsoleCP()) throw std::runtime_error("Cannot handle Ctrl+C");
+    const std::lock_guard lock(interrupt_mutex);
+    if (guard_depth == 0) {
+        interrupted.clear(std::memory_order_relaxed);
+        handler_registered = SetConsoleCtrlHandler(interrupt, TRUE) != 0;
+        // Detached clients can still cancel through the server protocol.
+        // 无控制台的客户端仍可通过服务协议取消。
+        if (!handler_registered && GetConsoleCP()) throw std::runtime_error("Cannot handle Ctrl+C");
+    }
+    ++guard_depth;
+    active_ = true;
 }
 
 TurnInterrupt::~TurnInterrupt() {
     reset_input();
-    if (registered_) SetConsoleCtrlHandler(interrupt, FALSE);
+    if (!active_) return;
+    const std::lock_guard lock(interrupt_mutex);
+    if (--guard_depth == 0 && handler_registered) {
+        SetConsoleCtrlHandler(interrupt, FALSE);
+        handler_registered = false;
+    }
 }
 
 bool TurnInterrupt::cancelled() noexcept { return interrupted.test(std::memory_order_relaxed); }
@@ -166,8 +180,45 @@ void enable_approvals() {
         throw std::runtime_error("Approvals require stdin and stderr on the same terminal.");
 }
 
-bool read_secret(std::string_view, const std::function<void(std::string_view)>&) {
-    throw std::runtime_error("Keychain setup is unavailable on this platform.");
+bool read_secret(std::string_view prompt, const std::function<void(std::string_view)>& consume) {
+    // Keep the secret out of the editor, history, command arguments and redirected streams.
+    // 密钥不进入编辑器、历史、命令参数或重定向的输入输出流。
+    enable_approvals();
+    TurnInterrupt interrupt;
+    const auto input = GetStdHandle(STD_INPUT_HANDLE);
+    DWORD original_mode = 0;
+    if (!GetConsoleMode(input, &original_mode))
+        throw std::runtime_error("Cannot inspect console input mode.");
+    if (!SetConsoleMode(input, original_mode & ~static_cast<DWORD>(ENABLE_ECHO_INPUT)))
+        throw std::runtime_error("Cannot disable input echo.");
+    struct RestoreMode {
+        HANDLE handle;
+        DWORD mode;
+        ~RestoreMode() { SetConsoleMode(handle, mode); }
+    } restore{input, original_mode};
+    struct WideSecret {
+        wchar_t data[4098]{};
+        ~WideSecret() { SecureZeroMemory(data, sizeof(data)); }
+    } wide;
+    print(stderr, prompt);
+    DWORD count = 0;
+    const BOOL ok = ReadConsoleW(input, wide.data, 4098, &count, nullptr);
+    print(stderr, "\n");
+    check_cancelled(TurnInterrupt::cancelled);
+    if (!ok || !count) return false;
+    std::size_t length = static_cast<std::size_t>(count);
+    while (length && (wide.data[length - 1] == L'\n' || wide.data[length - 1] == L'\r')) --length;
+    if (length == 0) return false;
+    if (length > 4096) throw std::runtime_error("Incomplete API key.");
+    std::string value = utf8(std::wstring_view(wide.data, length));
+    struct ScrubString {
+        std::string& text;
+        ~ScrubString() {
+            if (!text.empty()) SecureZeroMemory(text.data(), text.size());
+        }
+    } scrub{value};
+    consume(value);
+    return true;
 }
 
 ApprovalDecision confirm_decision(Approval kind, std::string_view preview, const std::function<bool()>& cancelled) {
