@@ -57,29 +57,33 @@ bool is_sensitive_glob_segment(std::string_view segment) noexcept {
            segment == ".git" || segment == ".mint";
 }
 
-void validate_edit_rule(const std::string& pattern, const std::string& perm_key) {
-    if (!is_edit_glob_pattern(pattern)) {
+void validate_edit_rule(const std::string& pattern, const std::string& perm_key, bool is_deny) {
+    const bool is_glob = is_edit_glob_pattern(pattern);
+    if (!is_glob && !is_deny) {
         if (!project_path::valid_components(pattern) || pattern.find_first_of("\\\t") != pattern.npos)
             throw std::runtime_error("Expected a workspace-relative file path or glob for permissions." + perm_key);
         return;
     }
-    // Reject empty, absolute, backslash, control-char, parent-segment, and explicit .env/.git/.mint globs.
-    // 拒绝空串、绝对路径、反斜杠、控制字符、父目录跳转及显式引用 .env/.git/.mint 的 glob 模式。
+    // Reject empty, absolute, backslash, control-char, and parent-segment rules.
+    // Exempt deny_edits from dotfile/.env/.git/.mint rejections for defense-in-depth rules.
+    // 拒绝空串、绝对路径、反斜杠、控制字符与父目录跳转；deny_edits 允许显式屏蔽 .env/.git/.mint 等敏感文件。
     if (pattern.empty() || pattern.starts_with('/') || pattern.find('\\') != pattern.npos ||
         pattern.find('\t') != pattern.npos || pattern.find("//") != pattern.npos ||
         unsafe_display(pattern)) {
-        throw std::runtime_error("Invalid glob pattern for permissions." + perm_key);
+        throw std::runtime_error(is_glob ? ("Invalid glob pattern for permissions." + perm_key)
+                                         : ("Expected a workspace-relative file path or glob for permissions." + perm_key));
     }
     std::size_t pos = 0;
     while (pos <= pattern.size()) {
-        const auto sep = pattern.find_first_of("/{,}", pos);
+        const auto sep = pattern.find_first_of(is_glob ? "/{,}" : "/", pos);
         const auto token = pattern.substr(pos, sep == pattern.npos ? pattern.size() - pos : sep - pos);
-        if (is_sensitive_glob_segment(token))
+        const bool bad = is_deny ? (token == "." || token == "..") : is_sensitive_glob_segment(token);
+        if (bad)
             throw std::runtime_error("Disallowed path segment in glob pattern for permissions." + perm_key);
         if (sep == pattern.npos) break;
         pos = sep + 1;
     }
-    static_cast<void>(compile_glob(pattern));
+    if (is_glob) static_cast<void>(compile_glob(pattern));
 }
 
 std::string require_line(const std::string& label, const Json& value, std::size_t max_bytes = 1024) {
@@ -180,8 +184,9 @@ Settings parse_settings(std::string_view text, bool allow_privileged) {
                     else if (!rules.empty()) out.project_skipped_privileged = true;
                 } else if (perm_key == "allow_edits" || perm_key == "deny_edits") {
                     auto paths = require_string_array("permissions." + perm_key, perm_val, false);
-                    for (const auto& path : paths) validate_edit_rule(path, perm_key);
-                    if (perm_key == "deny_edits") out.permissions.deny_edits = std::move(paths);
+                    const bool is_deny = perm_key == "deny_edits";
+                    for (const auto& path : paths) validate_edit_rule(path, perm_key, is_deny);
+                    if (is_deny) out.permissions.deny_edits = std::move(paths);
                     else if (allow_privileged) out.permissions.allow_edits = std::move(paths);
                     else if (!paths.empty()) out.project_skipped_privileged = true;
                 } else {
@@ -400,13 +405,178 @@ std::string_view trim_cmd_ws(std::string_view text) noexcept {
 constexpr std::string_view plain_command_chars =
     "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 ._/-=:+,@%";
 
-bool command_matches_single_rule(std::string_view command, std::string_view rule) noexcept {
+bool command_matches_prefix(std::string_view command, std::string_view rule) noexcept {
     command = trim_cmd_ws(command);
     if (rule.empty() || command.empty()) return false;
     if (command == rule) return true;
     if (rule.back() == ' ') return command.starts_with(rule);
     return command.starts_with(rule) && command.size() > rule.size() &&
            std::string_view(" \t<>").find(command[rule.size()]) != std::string_view::npos;
+}
+
+struct HeadToken {
+    char text[512]{};
+    std::size_t len = 0;
+    std::size_t raw_end = 0;
+    bool had_quote_or_escape = false;
+    bool truncated = false;
+};
+
+HeadToken read_head_token(std::string_view command, CommandSyntax syntax) noexcept {
+    HeadToken out;
+    std::size_t i = 0;
+    bool in_single = false;
+    bool in_double = false;
+    const auto push = [&](char ch) noexcept {
+        if (out.len < sizeof(out.text)) out.text[out.len++] = ch;
+        else out.truncated = true;
+    };
+    while (i < command.size()) {
+        const char ch = command[i];
+        if (!in_single && !in_double && (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == '<' || ch == '>'))
+            break;
+        if (syntax == CommandSyntax::Posix && !in_single && ch == '\\' && i + 1 < command.size()) {
+            out.had_quote_or_escape = true;
+            ++i;
+            push(command[i++]);
+            continue;
+        }
+        if (!in_double && ch == '\'') {
+            out.had_quote_or_escape = true;
+            in_single = !in_single;
+            ++i;
+            continue;
+        }
+        if (!in_single && ch == '"') {
+            out.had_quote_or_escape = true;
+            in_double = !in_double;
+            ++i;
+            continue;
+        }
+        push(ch);
+        ++i;
+    }
+    out.raw_end = i;
+    return out;
+}
+
+bool is_env_assignment_token(std::string_view token) noexcept {
+    const auto eq = token.find('=');
+    if (eq == token.npos || eq == 0) return false;
+    const auto name = token.substr(0, eq);
+    return valid_env_name(name);
+}
+
+bool matches_normalized_head(std::string_view head, std::string_view rest, std::string_view rule) noexcept {
+    if (head.empty() || rule.empty()) return false;
+    const auto sp = rule.find_first_of(" \t");
+    const auto rule_head = sp == rule.npos ? rule : rule.substr(0, sp);
+    if (head != rule_head) return false;
+    if (sp == rule.npos)
+        return rest.empty() || std::string_view(" \t<>").find(rest.front()) != std::string_view::npos;
+    if (rest.empty() || (rest.front() != ' ' && rest.front() != '\t')) return false;
+    auto rule_rest = rule.substr(sp);
+    while (!rule_rest.empty() && (rule_rest.front() == ' ' || rule_rest.front() == '\t')) rule_rest.remove_prefix(1);
+    while (!rest.empty() && (rest.front() == ' ' || rest.front() == '\t')) rest.remove_prefix(1);
+    if (rule_rest.empty()) return true;
+    return command_matches_prefix(rest, rule_rest);
+}
+
+std::string_view skip_wrapper_options(std::string_view head, std::string_view rest, CommandSyntax syntax) noexcept {
+    bool stop_flags = false;
+    for (int i = 0; i < 16; ++i) {
+        rest = trim_cmd_ws(rest);
+        if (rest.empty()) break;
+        const auto tok = read_head_token(rest, syntax);
+        if (tok.truncated || tok.raw_end == 0) break;
+        const std::string_view word(tok.text, tok.len);
+        const auto next = rest.substr(tok.raw_end);
+        if (head == "env" && is_env_assignment_token(word)) {
+            rest = next;
+            continue;
+        }
+        if (stop_flags) break;
+        if (word == "--") {
+            rest = next;
+            stop_flags = true;
+            continue;
+        }
+        if (head == "env") {
+            if (word == "-i" || word == "-0") {
+                rest = next;
+                continue;
+            }
+            if (word == "-u" || word == "-C" || word == "-S") {
+                const auto after = trim_cmd_ws(next);
+                const auto arg = read_head_token(after, syntax);
+                if (arg.raw_end == 0) break;
+                rest = after.substr(arg.raw_end);
+                continue;
+            }
+        } else if (head == "command") {
+            if (word == "-p" || word == "-v" || word == "-V") {
+                rest = next;
+                continue;
+            }
+        } else if (head == "exec") {
+            if (word == "-c" || word == "-l") {
+                rest = next;
+                continue;
+            }
+            if (word == "-a") {
+                const auto after = trim_cmd_ws(next);
+                const auto arg = read_head_token(after, syntax);
+                if (arg.raw_end == 0) break;
+                rest = after.substr(arg.raw_end);
+                continue;
+            }
+        } else if (head == "time") {
+            if (word == "-p") {
+                rest = next;
+                continue;
+            }
+        }
+        break;
+    }
+    return trim_cmd_ws(rest);
+}
+
+// Harden deny-rule matching against env assignments, wrapper commands, quotes, and path-qualified binaries.
+// 加固拒绝规则匹配，防止通过环境变量前缀、包装命令、引号或绝对路径二进制绕过。
+bool command_matches_deny_segment(std::string_view command, std::string_view rule, CommandSyntax syntax) noexcept {
+    if (rule.empty()) return false;
+    auto current = trim_cmd_ws(command);
+    if (current.empty()) return false;
+    const bool rule_has_sep = rule.find('/') != rule.npos ||
+                              (syntax == CommandSyntax::PowerShell && rule.find('\\') != rule.npos);
+    for (int depth = 0; depth < 16 && !current.empty(); ++depth) {
+        if (command_matches_prefix(current, rule)) return true;
+        const auto tok = read_head_token(current, syntax);
+        if (tok.truncated || tok.raw_end == 0) return false;
+        const std::string_view head(tok.text, tok.len);
+        const auto rest = current.substr(tok.raw_end);
+        if (syntax == CommandSyntax::Posix && is_env_assignment_token(head)) {
+            current = trim_cmd_ws(rest);
+            continue;
+        }
+        if (tok.had_quote_or_escape && matches_normalized_head(head, rest, rule)) return true;
+        std::string_view base = head;
+        const auto sep = syntax == CommandSyntax::PowerShell ? head.find_last_of("/\\") : head.rfind('/');
+        if (sep != head.npos && sep + 1 < head.size()) {
+            base = head.substr(sep + 1);
+            if (!rule_has_sep && matches_normalized_head(base, rest, rule)) return true;
+        }
+        if (base == "env" || base == "command" || base == "exec" ||
+            base == "nohup" || base == "time" || base == "builtin") {
+            const auto next = skip_wrapper_options(base, rest, syntax);
+            if (next.size() < current.size()) {
+                current = next;
+                continue;
+            }
+        }
+        return false;
+    }
+    return false;
 }
 
 // Walk nested command groups once. Stop conservatively if the nesting limit is exceeded.
@@ -417,7 +587,7 @@ bool matches_group(std::string_view command, std::string_view rule, std::size_t&
     auto start = pos;
     bool quoted = false;
     const auto matches = [&](std::size_t end) {
-        return command_matches_single_rule(command.substr(start, end - start), rule);
+        return command_matches_deny_segment(command.substr(start, end - start), rule, syntax);
     };
     while (pos < command.size()) {
         const auto index = pos++;
@@ -462,13 +632,13 @@ bool matches_group(std::string_view command, std::string_view rule, std::size_t&
 
 bool command_matches_rule(std::string_view command, std::string_view rule, CommandSyntax syntax) noexcept {
     if (rule.empty()) return false;
-    if (command_matches_single_rule(command, rule)) return true;
+    if (command_matches_deny_segment(command, rule, syntax)) return true;
     std::size_t pos = 0;
     return matches_group(command, rule, pos, syntax);
 }
 
 bool command_allowed_by_rule(std::string_view command, std::string_view rule) noexcept {
-    if (!command_matches_single_rule(command, rule)) return false;
+    if (!command_matches_prefix(command, rule)) return false;
     command = trim_cmd_ws(command);
     if (command == rule) return true;
     // Only extend prefixes with plain words. Shell syntax needs a complete rule or confirmation.

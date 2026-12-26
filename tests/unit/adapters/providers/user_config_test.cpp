@@ -351,6 +351,38 @@ int main() {
     check(!command_allowed_by_rules("git status & ctest", allows), "Background & accepted");
     check(!command_allowed_by_rules("git status && $(ctest)", allows), "Command substitution accepted");
 
+    // deny_edits permits defense-in-depth dotfile/sensitive rules while still blocking traversal/absolute paths.
+    // deny_edits 允许显式屏蔽敏感文件与隐藏目录，但仍拒绝父目录跳转与绝对路径。
+    const auto deny_sensitive = parse_settings(
+        R"({"permissions":{"deny_edits":[".env",".env.*",".mint/**",".git/**"]}})", false);
+    check(deny_sensitive.permissions.deny_edits.size() == 4);
+    const auto deny_matcher = compile_edit_rules_matcher(deny_sensitive.permissions.deny_edits);
+    check(deny_matcher(".env", false) && deny_matcher(".env.local", false) &&
+          deny_matcher(".mint/settings.json", false) && deny_matcher(".git/config", false));
+    for (const auto* bad_deny : {"../secret", "/etc/passwd", "src/../.env"}) {
+        mint::test::expect_error([&] {
+            static_cast<void>(parse_settings(std::string(R"({"permissions":{"deny_edits":[")") + bad_deny + R"("]}})", false));
+        });
+    }
+
+    // Hardened deny-rule normalization blocks env/wrapper/quote/path bypasses without relaxing allow rules.
+    // 加固后的拒绝规则归一化可拦截环境变量、包装命令、引号与绝对路径绕过，同时不放宽放行规则。
+    for (const auto* bypass : {
+             "FOO=1 rm -rf /",
+             "/bin/rm -rf /",
+             "'rm' -rf /",
+             "\"rm\" -rf /",
+             "\\rm -rf /",
+             "env rm -rf /",
+             "env -i FOO=1 /bin/rm -rf /",
+             "command rm -rf /",
+             "exec rm -rf /",
+         }) {
+        check(command_matches_rule(bypass, "rm -rf"), std::string("Deny bypass not caught: ") + bypass);
+    }
+    check(!command_allowed_by_rule("FOO=1 git status", "git status"));
+    check(!command_allowed_by_rule("/usr/bin/git status", "git status"));
+
     // Verify unified RuntimeConfig resolution precedence, provenance, merging, and formatting.
     // 验证统一 RuntimeConfig 的优先级解析、来源标记、配置合并与格式化输出。
     {
