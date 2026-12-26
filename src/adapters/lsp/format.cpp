@@ -297,6 +297,55 @@ std::string format_locations(const Json& result, const fs::path& workspace_root,
     return truncate_utf8(clean_output(out), max_bytes, "\n[output truncated]");
 }
 
+std::string format_call_hierarchy(const Json& result, bool incoming, const fs::path& workspace_root,
+                                  std::size_t max_bytes, const DocLookup& lookup_doc) {
+    const std::string_view empty_msg = incoming ? "No incoming calls found.\n" : "No outgoing calls found.\n";
+    if (!result.is_array() || result.empty()) return std::string(empty_msg);
+    const char* field = incoming ? "from" : "to";
+    std::vector<std::string> lines;
+    std::size_t omitted_external = 0;
+    bool truncated = false;
+    for (const auto& entry : result) {
+        if (!entry.is_object() || !entry.contains(field) || !entry[field].is_object()) continue;
+        const auto& item = entry[field];
+        if (!item.contains("uri") || !item["uri"].is_string()) continue;
+        const auto uri = item["uri"].get<std::string>();
+        const auto rel = uri_to_workspace_relative_canonical(uri, workspace_root);
+        if (!rel) {
+            ++omitted_external;
+            continue;
+        }
+        if (lines.size() >= max_locations) {
+            truncated = true;
+            break;
+        }
+        const auto name = item.contains("name") && item["name"].is_string()
+                              ? clean_output(item["name"].get_ref<const std::string&>())
+                              : std::string("symbol");
+        const int kind = item.contains("kind") && item["kind"].is_number_integer() ? item["kind"].get<int>() : 0;
+        Json range;
+        if (item.contains("selectionRange") && item["selectionRange"].is_object()) range = item["selectionRange"];
+        else if (item.contains("range") && item["range"].is_object()) range = item["range"];
+        std::string line = *rel;
+        if (const auto pos = extract_start(range, lookup_doc(uri, *rel)))
+            line += ":" + std::to_string(pos->first) + ":" + std::to_string(pos->second);
+        line += "  [" + symbol_kind_name(kind) + "] " + name;
+        lines.push_back(std::move(line));
+    }
+    if (lines.empty()) {
+        if (omitted_external > 0)
+            return std::string(incoming ? "No workspace incoming calls found (" : "No workspace outgoing calls found (") +
+                   std::to_string(omitted_external) + " external omitted).\n";
+        return std::string(empty_msg);
+    }
+    std::string out;
+    for (const auto& line : lines) out += line + '\n';
+    if (omitted_external > 0)
+        out += "(" + std::to_string(omitted_external) + " external call(s) omitted)\n";
+    if (truncated) out += "[calls truncated]\n";
+    return truncate_utf8(clean_output(out), max_bytes, "\n[output truncated]");
+}
+
 std::string format_hover(const Json& result, std::size_t max_bytes) {
     if (!result.is_object() || !result.contains("contents")) return "No hover information.\n";
     const auto& contents = result["contents"];

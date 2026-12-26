@@ -12,6 +12,7 @@
 #include <fstream>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <utility>
 
@@ -174,33 +175,37 @@ struct LspClient::Impl {
             [this](const std::string& u, std::string_view r) { return open_doc_text(u, r); });
     }
 
-    std::string run_definition(const std::string& path, std::int64_t line, std::int64_t col,
-                               const std::function<bool()>& cancelled) {
+    std::string run_locations(std::string_view method, const std::string& path, std::int64_t line,
+                              std::int64_t col, const std::function<bool()>& cancelled,
+                              std::optional<bool> include_decl = std::nullopt) {
         const std::lock_guard lock(mutex);
         const auto uri = ensure_open_unlocked(path, cancelled);
         const auto ch = utf16_char_for(uri, line, col);
-        const auto res = channel.request(
-            "textDocument/definition",
-            {{"textDocument", {{"uri", uri}}}, {"position", {{"line", line - 1}, {"character", ch}}}},
-            config.timeout, cancelled);
+        Json params{{"textDocument", {{"uri", uri}}}, {"position", {{"line", line - 1}, {"character", ch}}}};
+        if (include_decl) params["context"] = {{"includeDeclaration", *include_decl}};
+        const auto res = channel.request(method, params, config.timeout, cancelled);
         return lsp_detail::format_locations(
             res, root, config.max_output_bytes,
             [this](const std::string& u, std::string_view r) { return open_doc_text(u, r); });
     }
 
-    std::string run_references(const std::string& path, std::int64_t line, std::int64_t col, bool include_decl,
-                               const std::function<bool()>& cancelled) {
+    std::string run_call_hierarchy(const std::string& path, std::int64_t line, std::int64_t col, bool incoming,
+                                   const std::function<bool()>& cancelled) {
         const std::lock_guard lock(mutex);
         const auto uri = ensure_open_unlocked(path, cancelled);
         const auto ch = utf16_char_for(uri, line, col);
-        const auto res = channel.request(
-            "textDocument/references",
-            {{"textDocument", {{"uri", uri}}},
-             {"position", {{"line", line - 1}, {"character", ch}}},
-             {"context", {{"includeDeclaration", include_decl}}}},
+        const auto prepared = channel.request(
+            "textDocument/prepareCallHierarchy",
+            {{"textDocument", {{"uri", uri}}}, {"position", {{"line", line - 1}, {"character", ch}}}},
             config.timeout, cancelled);
-        return lsp_detail::format_locations(
-            res, root, config.max_output_bytes,
+        if (!prepared.is_array() || prepared.empty() || !prepared.front().is_object())
+            return "No call hierarchy item at position.\n";
+        const auto res = channel.request(
+            incoming ? "callHierarchy/incomingCalls" : "callHierarchy/outgoingCalls",
+            {{"item", prepared.front()}},
+            config.timeout, cancelled);
+        return lsp_detail::format_call_hierarchy(
+            res, incoming, root, config.max_output_bytes,
             [this](const std::string& u, std::string_view r) { return open_doc_text(u, r); });
     }
 
@@ -305,6 +310,8 @@ std::shared_ptr<LspClient> LspClient::connect(const LspServerConfig& config,
             {"textDocument",
              {{"documentSymbol", {{"hierarchicalDocumentSymbolSupport", true}}},
               {"definition", Json::object()},
+              {"implementation", Json::object()},
+              {"callHierarchy", Json::object()},
               {"references", Json::object()},
               {"diagnostic", Json::object()},
               {"hover", {{"contentFormat", Json::array({"plaintext", "markdown"})}}}}},
@@ -432,8 +439,9 @@ std::vector<std::string> LspClient::bind_tools(ToolRegistry& registry, std::vect
          .reusable = false, .parallel = false, .delegatable = false},
         [pick_for](const ToolArguments& args, const std::function<bool()>& cancelled) {
             const auto& path = std::get<std::string>(args.at("path"));
-            return pick_for(path)->run_definition(path, std::get<std::int64_t>(args.at("line")),
-                                                  std::get<std::int64_t>(args.at("column")), cancelled);
+            return pick_for(path)->run_locations(
+                "textDocument/definition", path, std::get<std::int64_t>(args.at("line")),
+                std::get<std::int64_t>(args.at("column")), cancelled);
         });
     registry.add_cancellable(
         {.name = "lsp_references",
@@ -444,9 +452,10 @@ std::vector<std::string> LspClient::bind_tools(ToolRegistry& registry, std::vect
          .reusable = false, .parallel = false, .delegatable = false},
         [pick_for](const ToolArguments& args, const std::function<bool()>& cancelled) {
             const auto& path = std::get<std::string>(args.at("path"));
-            return pick_for(path)->run_references(path, std::get<std::int64_t>(args.at("line")),
-                                                  std::get<std::int64_t>(args.at("column")),
-                                                  std::get<bool>(args.at("include_declaration")), cancelled);
+            return pick_for(path)->run_locations(
+                "textDocument/references", path, std::get<std::int64_t>(args.at("line")),
+                std::get<std::int64_t>(args.at("column")), cancelled,
+                std::get<bool>(args.at("include_declaration")));
         });
     registry.add_cancellable(
         {.name = "lsp_hover",
@@ -467,8 +476,40 @@ std::vector<std::string> LspClient::bind_tools(ToolRegistry& registry, std::vect
             const auto& path = std::get<std::string>(args.at("path"));
             return pick_for(path)->run_diagnostics(path, cancelled);
         });
+    registry.add_cancellable(
+        {.name = "lsp_implementation",
+         .description = "[LSP read-only] Find implementation locations for a symbol at 1-based line and column.",
+         .parameters = {path_param, line_param, col_param},
+         .reusable = false, .parallel = false, .delegatable = false},
+        [pick_for](const ToolArguments& args, const std::function<bool()>& cancelled) {
+            const auto& path = std::get<std::string>(args.at("path"));
+            return pick_for(path)->run_locations(
+                "textDocument/implementation", path, std::get<std::int64_t>(args.at("line")),
+                std::get<std::int64_t>(args.at("column")), cancelled);
+        });
+    registry.add_cancellable(
+        {.name = "lsp_incoming_calls",
+         .description = "[LSP read-only] Find workspace callers of a symbol at 1-based line and column.",
+         .parameters = {path_param, line_param, col_param},
+         .reusable = false, .parallel = false, .delegatable = false},
+        [pick_for](const ToolArguments& args, const std::function<bool()>& cancelled) {
+            const auto& path = std::get<std::string>(args.at("path"));
+            return pick_for(path)->run_call_hierarchy(path, std::get<std::int64_t>(args.at("line")),
+                                                      std::get<std::int64_t>(args.at("column")), true, cancelled);
+        });
+    registry.add_cancellable(
+        {.name = "lsp_outgoing_calls",
+         .description = "[LSP read-only] Find workspace callees invoked by a symbol at 1-based line and column.",
+         .parameters = {path_param, line_param, col_param},
+         .reusable = false, .parallel = false, .delegatable = false},
+        [pick_for](const ToolArguments& args, const std::function<bool()>& cancelled) {
+            const auto& path = std::get<std::string>(args.at("path"));
+            return pick_for(path)->run_call_hierarchy(path, std::get<std::int64_t>(args.at("line")),
+                                                      std::get<std::int64_t>(args.at("column")), false, cancelled);
+        });
     return {"lsp_document_symbols", "lsp_workspace_symbols", "lsp_definition",
-            "lsp_references", "lsp_hover", "lsp_diagnostics"};
+            "lsp_references", "lsp_hover", "lsp_diagnostics",
+            "lsp_implementation", "lsp_incoming_calls", "lsp_outgoing_calls"};
 }
 
 std::vector<std::string> LspClient::register_tools(ToolRegistry& registry) const {

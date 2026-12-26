@@ -37,6 +37,9 @@ FormattedSymbols format_workspace_symbols(const nlohmann::json& result,
                                           std::size_t max_bytes, const DocLookup& lookup_doc);
 std::string format_locations(const nlohmann::json& result, const std::filesystem::path& workspace_root,
                              std::size_t max_bytes, const DocLookup& lookup_doc);
+std::string format_call_hierarchy(const nlohmann::json& result, bool incoming,
+                                  const std::filesystem::path& workspace_root,
+                                  std::size_t max_bytes, const DocLookup& lookup_doc);
 std::string format_hover(const nlohmann::json& result, std::size_t max_bytes);
 
 } // namespace mint::lsp_detail（命名空间结束）

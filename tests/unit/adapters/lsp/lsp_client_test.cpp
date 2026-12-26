@@ -3,12 +3,20 @@
 #include "support/files.h"
 #include "support/temp_dir.h"
 
+#include <algorithm>
 #include <cctype>
+#include <cstdio>
 #include <filesystem>
+#include <iostream>
 #include <source_location>
 #include <string>
 #include <string_view>
 #include <vector>
+
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#endif
 
 namespace fs = std::filesystem;
 
@@ -19,9 +27,108 @@ void rejected(std::string_view cmd, std::source_location where = std::source_loc
     mint::test::expect_error([&] { static_cast<void>(mint::split_lsp_command(cmd)); }, where);
 }
 
+std::string extract_json_id(std::string_view body) {
+    const auto key = body.find("\"id\":");
+    if (key == body.npos) return {};
+    auto pos = key + 5;
+    while (pos < body.size() && body[pos] == ' ') ++pos;
+    std::string out;
+    while (pos < body.size() && body[pos] >= '0' && body[pos] <= '9') out.push_back(body[pos++]);
+    return out;
+}
+
+std::string extract_json_string(std::string_view body, std::string_view field) {
+    const std::string needle = "\"" + std::string(field) + "\":\"";
+    const auto pos = body.find(needle);
+    if (pos == body.npos) return {};
+    const auto start = pos + needle.size();
+    const auto end = body.find('"', start);
+    if (end == body.npos) return {};
+    return std::string(body.substr(start, end - start));
+}
+
+void write_lsp_frame(const std::string& payload) {
+    std::cout << "Content-Length: " << payload.size() << "\r\n\r\n" << payload << std::flush;
+}
+
+// Minimal stdio mock LSP server exercising implementation and call hierarchy requests.
+// 最小化标准输入输出模拟 LSP 服务端，用于验证实现跳转与调用层次请求。
+int run_mock_lsp_server() {
+#ifdef _WIN32
+    _setmode(_fileno(stdin), _O_BINARY);
+    _setmode(_fileno(stdout), _O_BINARY);
+#endif
+    std::string file_uri;
+    for (;;) {
+        std::size_t length = 0;
+        std::string header;
+        bool got_header = false;
+        while (std::getline(std::cin, header)) {
+            if (!header.empty() && header.back() == '\r') header.pop_back();
+            if (header.empty()) {
+                got_header = true;
+                break;
+            }
+            if (header.starts_with("Content-Length:")) {
+                auto val = header.substr(15);
+                while (!val.empty() && val.front() == ' ') val.erase(val.begin());
+                length = static_cast<std::size_t>(std::stoull(val));
+            }
+        }
+        if (!got_header || !length) break;
+        std::string body(length, '\0');
+        std::cin.read(body.data(), static_cast<std::streamsize>(length));
+        if (!std::cin) break;
+        const auto id = extract_json_id(body);
+        if (body.find("\"method\":\"textDocument/didOpen\"") != body.npos) {
+            const auto uri = extract_json_string(body, "uri");
+            if (!uri.empty()) file_uri = uri;
+            continue;
+        }
+        if (id.empty()) continue;
+        if (body.find("\"method\":\"initialize\"") != body.npos) {
+            write_lsp_frame("{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"result\":{\"capabilities\":{}}}");
+        } else if (body.find("\"method\":\"shutdown\"") != body.npos) {
+            write_lsp_frame("{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"result\":null}");
+            break;
+        } else if (body.find("\"method\":\"textDocument/implementation\"") != body.npos) {
+            write_lsp_frame("{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"result\":["
+                            "{\"uri\":\"" + file_uri + "\",\"range\":{\"start\":{\"line\":1,\"character\":0},\"end\":{\"line\":1,\"character\":5}}},"
+                            "{\"uri\":\"file:///etc/passwd\",\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":1}}}"
+                            "]}");
+        } else if (body.find("\"method\":\"textDocument/prepareCallHierarchy\"") != body.npos) {
+            write_lsp_frame("{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"result\":[{"
+                            "\"name\":\"target_fn\",\"kind\":12,\"uri\":\"" + file_uri + "\","
+                            "\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":9}},"
+                            "\"selectionRange\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":9}}}]}");
+        } else if (body.find("\"method\":\"callHierarchy/incomingCalls\"") != body.npos) {
+            write_lsp_frame("{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"result\":[{"
+                            "\"from\":{\"name\":\"caller_fn\",\"kind\":12,\"uri\":\"" + file_uri + "\","
+                            "\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":5}},"
+                            "\"selectionRange\":{\"start\":{\"line\":0,\"character\":4},\"end\":{\"line\":0,\"character\":9}}},"
+                            "\"fromRanges\":[]},{"
+                            "\"from\":{\"name\":\"outside_fn\",\"kind\":12,\"uri\":\"file:///etc/passwd\","
+                            "\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":1}},"
+                            "\"selectionRange\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":1}}},"
+                            "\"fromRanges\":[]}]}");
+        } else if (body.find("\"method\":\"callHierarchy/outgoingCalls\"") != body.npos) {
+            write_lsp_frame("{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"result\":[{"
+                            "\"to\":{\"name\":\"callee_fn\",\"kind\":6,\"uri\":\"" + file_uri + "\","
+                            "\"range\":{\"start\":{\"line\":1,\"character\":2},\"end\":{\"line\":1,\"character\":8}},"
+                            "\"selectionRange\":{\"start\":{\"line\":1,\"character\":2},\"end\":{\"line\":1,\"character\":8}}},"
+                            "\"fromRanges\":[]}]}");
+        } else {
+            write_lsp_frame("{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"result\":null}");
+        }
+    }
+    return 0;
+}
+
 } // namespace（匿名命名空间）
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc > 1 && std::string_view(argv[1]) == "--mock-lsp-server")
+        return run_mock_lsp_server();
     check(mint::split_lsp_command("clangd --background-index") ==
                std::vector<std::string>({"clangd", "--background-index"}),
            "Simple LSP command split failed");
@@ -67,4 +174,42 @@ int main() {
     const auto traversal = mint::path_to_file_uri(canonical_root / "src/../../outside.cpp");
     check(!mint::uri_to_workspace_relative(traversal, canonical_root).has_value(),
            "Traversal URI should be rejected");
+
+#ifndef MINT_TEST_NO_PROCESS
+    // Verify lsp_implementation, lsp_incoming_calls, and lsp_outgoing_calls with external URI filtering.
+    // 验证 lsp_implementation、lsp_incoming_calls 与 lsp_outgoing_calls 及工作区外 URI 过滤。
+    {
+        const auto self_u8 = fs::absolute(argv[0]).u8string();
+        const std::string self(self_u8.begin(), self_u8.end());
+        mint::LspServerConfig cfg;
+        cfg.workspace_root = canonical_root;
+        cfg.command = {self, "--mock-lsp-server"};
+        auto client = mint::LspClient::connect(cfg);
+        mint::ToolRegistry registry;
+        const auto names = client->register_tools(registry);
+        check(std::ranges::find(names, "lsp_implementation") != names.end(), "Missing lsp_implementation");
+        check(std::ranges::find(names, "lsp_incoming_calls") != names.end(), "Missing lsp_incoming_calls");
+        check(std::ranges::find(names, "lsp_outgoing_calls") != names.end(), "Missing lsp_outgoing_calls");
+
+        const mint::ToolArguments pos_args{{"path", std::string("src/my file.cpp")},
+                                           {"line", std::int64_t{1}},
+                                           {"column", std::int64_t{1}}};
+        const auto impl_res = registry.execute({"l1", "lsp_implementation", pos_args});
+        check(!impl_res.failed, impl_res.output);
+        check(impl_res.output.find("src/my file.cpp:2:1") != std::string::npos, impl_res.output);
+        check(impl_res.output.find("external location(s) omitted") != std::string::npos, impl_res.output);
+        check(impl_res.output.find("passwd") == std::string::npos, impl_res.output);
+
+        const auto in_res = registry.execute({"l2", "lsp_incoming_calls", pos_args});
+        check(!in_res.failed, in_res.output);
+        check(in_res.output.find("src/my file.cpp:1:5  [function] caller_fn") != std::string::npos, in_res.output);
+        check(in_res.output.find("1 external call(s) omitted") != std::string::npos, in_res.output);
+        check(in_res.output.find("outside_fn") == std::string::npos, in_res.output);
+
+        const auto out_res = registry.execute({"l3", "lsp_outgoing_calls", pos_args});
+        check(!out_res.failed, out_res.output);
+        check(out_res.output.find("src/my file.cpp:2:3  [method] callee_fn") != std::string::npos, out_res.output);
+        client->close();
+    }
+#endif
 }
