@@ -28,6 +28,7 @@ def test_replies(mint, root, server, delayed):
         rpc("prepare", "ask", prompt="read @missing.txt"),
         rpc(0, "ask", prompt=" "),
         rpc(-12, "ask", prompt=123),
+        rpc(99, "no_such_method"),
         {"method": "ask", "id": "flat", "prompt": "plain"},
         rpc("end", "shutdown"),
     ]
@@ -43,19 +44,22 @@ def test_replies(mint, root, server, delayed):
     records = list(map(json.loads, run.stdout.splitlines()))
     envelopes = [r for r in records if r.get("jsonrpc") == "2.0"]
     by_id = {r["id"]: r for r in envelopes}
-    assert len(envelopes) == len(by_id) == 6 and set(by_id) == {"7", "bad", "prepare", "0", "-12", "end"}
+    assert len(envelopes) == len(by_id) == 7 and set(by_id) == {7, "bad", "prepare", 0, -12, 99, "end"}
+    assert all(isinstance(r["id"], int) for r in envelopes if r["id"] in (7, 0, -12, 99))
     flat, = [r for r in records if r.get("type") in ("result", "error")]
     assert flat["request_id"] == "flat" and flat["answer"] == "plain response", flat
-    ok = by_id["7"]["result"]
+    ok = by_id[7]["result"]
     assert ok["request_id"] == "7" and ok["answer"] == "created" and ok["answered"], ok
     assert ok["saved_revision"] > 0 and ok["checkpoint_id"] == 1 and ok["session"] == "work", ok
     assert (root / "result.txt").read_bytes() == b"ok"
     failed = by_id["bad"]["result"]
     assert failed["status"] == "failed" and "503" in failed["error"] and not failed["answered"], failed
     assert "Question not sent" in by_id["prepare"]["error"]["message"]
-    assert by_id["-12"]["error"]["code"] == -32602 and "prompt" in by_id["0"]["error"]["message"]
-    for name in ("7", "bad"):
-        events = [r for r in records if r.get("request_id") == name]
+    assert by_id[-12]["error"]["code"] == -32602 and "prompt" in by_id[0]["error"]["message"]
+    assert by_id[99]["error"]["code"] == -32601
+    for name in (7, "bad"):
+        req_id = str(name)
+        events = [r for r in records if r.get("request_id") == req_id]
         assert events[0]["type"] == "turn_started" and events[-1]["type"] == "turn_finished"
         assert records.index(events[-1]) < records.index(by_id[name])
         assert events[-1]["budget"] == by_id[name]["result"]["budget"]

@@ -219,7 +219,7 @@ int main() {
 
     const auto rpc_req = protocol::parse_request(
         R"({"jsonrpc":"2.0","id":42,"method":"ask","params":{"versions":[1,2],"schema_version":1,"prompt":"hello","stream":true,"expand_mentions":false,"live":true,"target_id":"t1","approval_id":"a1","decision":"allow_once","reason":"ok","count":3,"attachments":["x.txt"]}})");
-    check(rpc_req.jsonrpc && rpc_req.id == "42" && rpc_req.method == "ask" &&
+    check(rpc_req.jsonrpc && rpc_req.numeric_id && rpc_req.id == "42" && rpc_req.method == "ask" &&
           rpc_req.versions == std::vector<std::uint64_t>({1, 2}) && rpc_req.schema == 1 &&
           rpc_req.prompt == "hello" && rpc_req.stream && !rpc_req.expand_mentions && rpc_req.live &&
           rpc_req.target_id == "t1" && rpc_req.approval_id == "a1" && rpc_req.decision == "allow_once" &&
@@ -227,11 +227,12 @@ int main() {
           rpc_req.attachments == std::vector<std::string>({"x.txt"}));
 
     const auto rpc_str_id = protocol::parse_request(R"({"jsonrpc":"2.0","id":"abc","method":"agents/list"})");
-    check(rpc_str_id.jsonrpc && rpc_str_id.id == "abc" && rpc_str_id.method == "agents/list");
+    check(rpc_str_id.jsonrpc && !rpc_str_id.numeric_id && rpc_str_id.id == "abc" && rpc_str_id.method == "agents/list");
 
     const auto rpc_zero_id = protocol::parse_request(R"({"jsonrpc":"2.0","id":0,"method":"status"})");
-    check(rpc_zero_id.jsonrpc && rpc_zero_id.id == "0" && rpc_zero_id.method == "status");
-    check(protocol::parse_request(R"({"jsonrpc":"2.0","id":-23,"method":"status"})").id == "-23");
+    check(rpc_zero_id.jsonrpc && rpc_zero_id.numeric_id && rpc_zero_id.id == "0" && rpc_zero_id.method == "status");
+    const auto rpc_neg_id = protocol::parse_request(R"({"jsonrpc":"2.0","id":-23,"method":"status"})");
+    check(rpc_neg_id.numeric_id && rpc_neg_id.id == "-23");
 
     for (const auto* bad_req : {
              R"({"jsonrpc":"1.0","id":"1","method":"status"})",
@@ -243,10 +244,16 @@ int main() {
         mint::test::expect_error([&] { static_cast<void>(protocol::parse_request(bad_req)); });
     }
 
-    // Verify JSON-RPC 2.0 result and error envelope formatting including null ID and DEL escaping.
-    // 校验 JSON-RPC 2.0 result/error 信封格式，涵盖 null ID 及 DEL 转义。
+    // Verify JSON-RPC 2.0 result and error envelope formatting including numeric/null IDs and DEL escaping.
+    // 校验 JSON-RPC 2.0 result/error 信封格式，涵盖整数/null ID 及 DEL 转义。
     check(format_jsonrpc_result("7", R"({"type":"ok"})") ==
           R"({"jsonrpc":"2.0","id":"7","result":{"type":"ok"}})");
+    check(format_jsonrpc_result("7", R"({"type":"ok"})", true) ==
+          R"({"jsonrpc":"2.0","id":7,"result":{"type":"ok"}})");
+    check(format_jsonrpc_result("0", R"({"type":"ok"})", true) ==
+          R"({"jsonrpc":"2.0","id":0,"result":{"type":"ok"}})");
+    check(format_jsonrpc_error("-12", -32601, "Method not found", true) ==
+          R"({"jsonrpc":"2.0","id":-12,"error":{"code":-32601,"message":"Method not found"}})");
     check(format_jsonrpc_result("", R"({"type":"ok"})") ==
           R"({"jsonrpc":"2.0","id":null,"result":{"type":"ok"}})");
     check(format_jsonrpc_result("7", "not-json") ==

@@ -138,7 +138,8 @@ std::string Conversation::prepare_turn(std::string& question, TurnOptions& optio
 }
 
 bool Conversation::run_turn(std::string question, bool stream, bool expand_mentions, Output output, TaskMode mode,
-                            std::string_view request_id, std::function<bool()> cancelled) {
+                            std::string_view request_id, std::function<bool()> cancelled,
+                            bool numeric_request_id) {
     // Serve mode runs turns on a worker thread; avoid mutating the process-global SIGINT handler.
     // 服务模式在工作线程执行轮次，避免修改进程全局的 SIGINT 处理器。
     std::optional<console::TurnInterrupt> guard;
@@ -178,7 +179,8 @@ bool Conversation::run_turn(std::string question, bool stream, bool expand_menti
         options.recovery_prompt = question;
     if (auto error = prepare_turn(question, options, expand_mentions, output); !error.empty()) {
         if (listen) drop_followups();
-        if (output == Output::JsonRpc) write_json_line(stdout, format_jsonrpc_error(request_id, -32603, error));
+        if (output == Output::JsonRpc)
+            write_json_line(stdout, format_jsonrpc_error(request_id, -32603, error, numeric_request_id));
         else if (json) write_json_line(stdout, format_json_error(error, request_id));
         else print(stderr, "mint: " + error + "\n");
         return false;
@@ -268,7 +270,8 @@ bool Conversation::run_turn(std::string question, bool stream, bool expand_menti
     // Stream flat events, then emit the actual runtime result exactly once in the requested envelope.
     // 过程事件保持扁平格式，最后按请求的封装格式仅发送一次运行时真实结果。
     if (json) write_json_line(stdout, format_json_result(result, runtime_.last_usage(), runtime_.run_usage(),
-                                runtime_.models().primary().model, request_id, output == Output::JsonRpc));
+                                runtime_.models().primary().model, request_id, output == Output::JsonRpc,
+                                numeric_request_id));
     return result.status == TurnStatus::Completed;
 }
 

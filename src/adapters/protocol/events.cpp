@@ -6,6 +6,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -37,10 +38,23 @@ std::string encode(const Json& value) {
     return safe;
 }
 
-std::string encode_rpc_result(std::string_view id, Json payload) {
+Json encode_rpc_id(std::string_view id, bool numeric_id) {
+    if (id.empty()) return nullptr;
+    if (numeric_id) {
+        std::int64_t signed_id = 0;
+        const auto [sptr, sec] = std::from_chars(id.data(), id.data() + id.size(), signed_id);
+        if (sec == std::errc{} && sptr == id.data() + id.size()) return signed_id;
+        std::uint64_t unsigned_id = 0;
+        const auto [uptr, uec] = std::from_chars(id.data(), id.data() + id.size(), unsigned_id);
+        if (uec == std::errc{} && uptr == id.data() + id.size()) return unsigned_id;
+    }
+    return id;
+}
+
+std::string encode_rpc_result(std::string_view id, Json payload, bool numeric_id) {
     Json out;
     out["jsonrpc"] = "2.0";
-    out["id"] = id.empty() ? Json(nullptr) : Json(id);
+    out["id"] = encode_rpc_id(id, numeric_id);
     out["result"] = std::move(payload);
     return encode(out);
 }
@@ -209,20 +223,20 @@ HookDecision parse_hook_output(std::string_view output, int exit_code, bool time
             {}};
 }
 
-std::string format_jsonrpc_result(std::string_view id, std::string_view inner_json) {
+std::string format_jsonrpc_result(std::string_view id, std::string_view inner_json, bool numeric_id) {
     // Wrap an existing JSON payload in a JSON-RPC 2.0 result envelope.
     // 将既有 JSON 载荷封装进 JSON-RPC 2.0 result 信封。
     auto parsed = Json::parse(inner_json.begin(), inner_json.end(), nullptr, false);
     if (parsed.is_discarded()) parsed = Json::object();
-    return encode_rpc_result(id, std::move(parsed));
+    return encode_rpc_result(id, std::move(parsed), numeric_id);
 }
 
-std::string format_jsonrpc_error(std::string_view id, int code, std::string_view message) {
+std::string format_jsonrpc_error(std::string_view id, int code, std::string_view message, bool numeric_id) {
     // Emit a JSON-RPC 2.0 error envelope with DEL escaping for single-line safety.
     // 输出 JSON-RPC 2.0 error 信封，并对 DEL 做转义以保证单行安全。
     Json out;
     out["jsonrpc"] = "2.0";
-    out["id"] = id.empty() ? Json(nullptr) : Json(id);
+    out["id"] = encode_rpc_id(id, numeric_id);
     out["error"] = {{"code", code}, {"message", message}};
     return encode(out);
 }
@@ -353,7 +367,7 @@ std::string format_task_status(std::string_view session, std::uint64_t revision,
 
 std::string format_json_result(const TurnResult& result, const std::optional<TurnUsage>& last_usage,
                                const RunUsage& run_usage, std::string_view model,
-                               std::string_view request_id, bool jsonrpc) {
+                               std::string_view request_id, bool jsonrpc, bool numeric_id) {
     auto out = record("result", request_id);
     out["status"] = turn_status_text(result.status);
     out["answered"] = result.answered();
@@ -382,7 +396,7 @@ std::string format_json_result(const TurnResult& result, const std::optional<Tur
                   {"limit_nano_usd", run_usage.limit_nano_usd ? Json(*run_usage.limit_nano_usd) : Json(nullptr)},
                   {"remaining_nano_usd", remaining ? Json(*remaining) : Json(nullptr)}};
     out["external"] = external_json(result.external);
-    return jsonrpc ? encode_rpc_result(request_id, std::move(out)) : encode(out);
+    return jsonrpc ? encode_rpc_result(request_id, std::move(out), numeric_id) : encode(out);
 }
 
 std::string format_json_error(std::string_view message, std::string_view request_id) {

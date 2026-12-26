@@ -29,11 +29,11 @@ using protocol::Request;
 // Wrap responses in a JSON-RPC 2.0 envelope only when requested, preserving flat JSONL v1.
 // 仅在请求启用 JSON-RPC 2.0 时封装响应信封，保留扁平 JSONL v1 兼容性。
 std::string wrap_result(const Request& req, std::string_view payload) {
-    return req.jsonrpc ? format_jsonrpc_result(req.id, payload) : std::string(payload);
+    return req.jsonrpc ? format_jsonrpc_result(req.id, payload, req.numeric_id) : std::string(payload);
 }
 
 std::string wrap_error(const Request& req, std::string_view message, int code = -32603) {
-    return req.jsonrpc ? format_jsonrpc_error(req.id, code, message) : format_json_error(message, req.id);
+    return req.jsonrpc ? format_jsonrpc_error(req.id, code, message, req.numeric_id) : format_json_error(message, req.id);
 }
 
 std::string_view approval_kind_name(console::Approval kind) noexcept {
@@ -299,7 +299,7 @@ std::optional<Request> receive(Inbox& inbox) {
             if (req.method == "shutdown") return req;
             inbox.submit(std::move(req));
         } catch (const protocol::RpcRequestError& error) {
-            write_json_line(stdout, format_jsonrpc_error(error.id, error.code, error.what()));
+            write_json_line(stdout, format_jsonrpc_error(error.id, error.code, error.what(), error.numeric_id));
         } catch (const std::exception& error) {
             write_json_line(stdout, format_json_error(error.what()));
         }
@@ -332,7 +332,7 @@ int Conversation::serve() {
             draft_.attachments = std::move(loaded);
             run_turn(std::move(*req.prompt), req.stream, req.expand_mentions,
                      req.jsonrpc ? Output::JsonRpc : Output::Json, planning() ? TaskMode::Plan : TaskMode::Run,
-                     req.id, [&inbox] { return inbox.cancelled(); });
+                     req.id, [&inbox] { return inbox.cancelled(); }, req.numeric_id);
         } else if (req.method == "rewind") {
             const auto count = req.count.value_or(1);
             const auto remaining = runtime_.rewind(count);
@@ -344,7 +344,7 @@ int Conversation::serve() {
         } else if (req.method == "status") {
             write_json_line(stdout, wrap_result(req, snapshot().status(req.id)));
         } else {
-            write_json_line(stdout, wrap_error(req, "Unknown method: " + req.method, -32600));
+            write_json_line(stdout, wrap_error(req, "Unknown method: " + req.method, -32601));
         }
     };
 

@@ -107,8 +107,12 @@ Request parse_request(std::string_view line) {
     int code = -32600;
     try {
         if (const auto id = data.find("id"); id != data.end()) {
-            if (req.jsonrpc && id->is_number_integer()) req.id = id->dump();
-            else req.id = read_string(*id);
+            if (req.jsonrpc && id->is_number_integer()) {
+                req.id = id->dump();
+                req.numeric_id = true;
+            } else {
+                req.id = read_string(*id);
+            }
         }
         if (const auto method = data.find("method"); method != data.end()) req.method = read_string(*method);
         if (req.method.empty()) throw std::runtime_error("JSON request requires a non-empty 'method' string.");
@@ -122,7 +126,7 @@ Request parse_request(std::string_view line) {
             for (const auto& [key, value] : it->items()) apply_field(req, key, value);
         }
     } catch (const std::runtime_error& error) {
-        if (req.jsonrpc) throw RpcRequestError(std::move(req.id), code, error.what());
+        if (req.jsonrpc) throw RpcRequestError(std::move(req.id), code, error.what(), req.numeric_id);
         throw;
     }
     return req;

@@ -49,7 +49,8 @@ private:
     PermissionSnapshot permissions() const;
     std::string mode_label() const;
     bool run_turn(std::string question, bool stream, bool expand_mentions, Output output, TaskMode mode,
-                  std::string_view request_id = {}, std::function<bool()> cancelled = {});
+                  std::string_view request_id = {}, std::function<bool()> cancelled = {},
+                  bool numeric_request_id = false);
     std::string prepare_turn(std::string& question, TurnOptions& options, bool expand_mentions, Output output);
     void prepare_links(std::string_view prompt, TurnOptions& options);
     std::string web_status() const;
