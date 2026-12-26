@@ -57,12 +57,26 @@ ConversationInput read_conversation_input(CliOptions& cli, const WorkspaceHost& 
             throw std::runtime_error("--output-schema requires a question, stdin prompt or --review.");
         return {Kind::Chat};
     }
-    std::string question;
-    if (cli.question) question = std::move(*cli.question);
-    else console::read_input(question);
-    if (question.find_first_not_of(" \t\r\n") == question.npos)
+    ConversationInput input{Kind::Question};
+    if (cli.question) {
+        input.prompt = std::move(*cli.question);
+        // Only the positional prompt may request file or URL reads when stdin supplies extra context.
+        // 管道补充材料时，仅允许位置提示词触发文件或网址读取。
+        if (!console::is_terminal()) {
+            std::string piped;
+            console::read_input(piped);
+            if (piped.find_first_not_of(" \t\r\n") != piped.npos) {
+                input.direct_bytes = input.prompt.size();
+                input.prompt.append(ConversationInput::piped_header).append(piped);
+                if (input.prompt.size() > console::max_input) throw std::runtime_error("Input exceeds 1 MiB");
+            }
+        }
+    } else {
+        console::read_input(input.prompt);
+    }
+    if (input.prompt.find_first_not_of(" \t\r\n") == input.prompt.npos)
         throw std::runtime_error("Empty prompt. Run 'mint --help' for usage.");
-    return {Kind::Question, std::move(question)};
+    return input;
 }
 
 int run_conversation(AgentRuntime& runtime, ModelService& registry, CliOptions cli,
@@ -92,6 +106,7 @@ int run_conversation(AgentRuntime& runtime, ModelService& registry, CliOptions c
     chat.set_show_thinking(cli.show_thinking);
     if (!cli.session.empty()) chat.open(cli.session, !cli.resume, cli.json || cli.action == CliAction::Serve);
     chat.set_attachments(std::move(input.attachments));
+    chat.set_direct_prompt_bytes(input.direct_bytes);
     if (input.kind == Kind::Serve) return chat.serve();
     if (cli.continue_task) return chat.continue_task(cli.stream, cli.json) ? 0 : 1;
     if (input.kind == Kind::Chat) return chat.chat();

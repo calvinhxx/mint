@@ -2,6 +2,7 @@
 #include "commands/model_controller.h"
 #include "cli/console.h"
 #include "cli/display.h"
+#include "cli/invocation.h"
 #include "core/cancellation.h"
 #include "input/turn_input.h"
 #include "cli/json_events.h"
@@ -55,12 +56,15 @@ std::string Conversation::prepare_turn(std::string& question, TurnOptions& optio
     options.include_summary = !history_limit_.has_value();
     options.semantic_summary = semantic_summary_ && options.include_summary;
     try {
-        // Only inspect freshly typed prompts, before expanding mentions, reviews or project files.
-        // 只解析用户本次直接提交的提示词，在展开引用、审查内容和项目文件之前完成。
+        // Only expand the direct prompt. Continuations restore the boundary from the saved text.
+        // 只展开用户直接输入的提示词。续跑时从保存的文本中恢复管道原文的边界。
+        const auto direct_bytes = options.mode == TaskMode::Continue
+            ? question.find(ConversationInput::piped_header) : std::exchange(draft_.direct_bytes, std::string::npos);
+        const auto prompt = std::string_view(question).substr(0, direct_bytes);
         if ((expand_mentions || host_.permissions.serving) && options.mode != TaskMode::Continue)
-            prepare_links(question, options);
+            prepare_links(prompt, options);
         if (expand_mentions && host_.workspace.expand_mentions)
-            question = host_.workspace.expand_mentions(question, options.cancelled);
+            question.replace(0, prompt.size(), host_.workspace.expand_mentions(prompt, options.cancelled));
         if (!active_skills_.empty() && host_.extensions.build_skill_instructions)
             options.skill_instructions = host_.extensions.build_skill_instructions(active_skills_);
         // Provide progressive skill discovery and on-demand body loading only for unactivated skills.

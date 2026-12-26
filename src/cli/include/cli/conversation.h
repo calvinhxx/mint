@@ -37,6 +37,7 @@ public:
     void set_reasoning_effort(ReasoningEffort effort);
     void set_show_thinking(bool enabled) { show_thinking_ = enabled; }
     void set_attachments(std::vector<Attachment> attachments) { draft_.attachments = std::move(attachments); }
+    void set_direct_prompt_bytes(std::size_t bytes) { draft_.direct_bytes = bytes; }
     bool continue_task(bool stream, bool json = false);
     bool ask(std::string question, bool stream = false, bool expand_mentions = true);
     bool ask_json(std::string question, bool stream = false, bool expand_mentions = true);
@@ -103,6 +104,7 @@ private:
         std::vector<Attachment> attachments;
         std::deque<std::string> followups;
         std::string feedback;
+        std::size_t direct_bytes = std::string::npos;
         bool clear() {
             const bool attached = !attachments.empty();
             *this = {};

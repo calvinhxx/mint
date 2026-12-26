@@ -292,6 +292,22 @@ def test_cli(mint, root, server):
         encoding="utf-8", capture_output=True, timeout=10)
     assert bad_attach.returncode != 0 and not server.calls, bad_attach
 
+    # Verify piped stdin combines with positional prompt while empty stdin stays a no-op.
+    # 验证非空管道 stdin 与位置提示词合并，而空 stdin 保持无操作。
+    server.calls, server.replies = [], [completed(MESSAGE), completed(MESSAGE)]
+    piped = subprocess.run([mint, "review this"], cwd=root, env=responses_env(root, server),
+                           input="diff --git a/x b/x", encoding="utf-8", capture_output=True, timeout=10)
+    assert piped.returncode == 0, piped
+    piped_prompt = server.calls[0][2]["input"][-1]["content"]
+    piped_text = piped_prompt[-1]["text"] if isinstance(piped_prompt, list) else piped_prompt
+    assert "review this" in piped_text and "diff --git a/x b/x" in piped_text, piped_prompt
+    plain_empty = subprocess.run([mint, "only prompt"], cwd=root, env=responses_env(root, server),
+                                 input="", encoding="utf-8", capture_output=True, timeout=10)
+    assert plain_empty.returncode == 0, plain_empty
+    plain_prompt = server.calls[1][2]["input"][-1]["content"]
+    plain_text = plain_prompt[-1]["text"] if isinstance(plain_prompt, list) else plain_prompt
+    assert plain_text == "only prompt", plain_prompt
+
     # Verify bare `mint serve` subcommand emits JSON error on bad flags.
     # 验证裸子命令 `mint serve` 遇到非法选项时仍输出 JSON 错误。
     bad_serve = subprocess.run([mint, "serve", "--bad-flag"], cwd=root, env=responses_env(root, server),
