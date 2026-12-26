@@ -24,6 +24,7 @@ private:
     std::size_t bytes_ = 0;
     std::size_t delivered_ = 0;
     bool root_delivered_ = false;
+    bool explained_ = false;
 };
 
 } // namespace mint（命名空间结束）
